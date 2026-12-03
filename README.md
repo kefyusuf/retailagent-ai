@@ -13,6 +13,7 @@ Identify seven-day stockout risks for a region, propose feasible transfers with 
 - [Architecture](docs/architecture/SYSTEM-ARCHITECTURE.md) and [domain model](docs/architecture/DOMAIN-MODEL.md).
 - [ADR index](docs/adr/README.md) — proposed decisions and validation gates.
 - [Roadmap](docs/roadmap/ROADMAP.md), [work items](docs/roadmap/WORK-ITEMS.md), [acceptance](docs/product/MVP-ACCEPTANCE.md).
+- [Standards and conventions](docs/engineering/STANDARDS-AND-CONVENTIONS.md), [work item gate](docs/engineering/WORK-ITEM-STANDARD-GATE.md), [M0 review](docs/engineering/M0-STANDARDS-REVIEW.md).
 - [Engineering playbook](docs/engineering/ENGINEERING-PLAYBOOK.md) and [AGENTS.md](AGENTS.md).
 - [Orchestration](docs/contracts/ORCHESTRATION-CONTRACT.md), [tools](docs/contracts/TOOL-CONTRACT.md), [provider](docs/contracts/MODEL-PROVIDER-CONTRACT.md), [verification](docs/contracts/VERIFICATION-CONTRACT.md).
 - [RAG and memory](docs/architecture/KNOWLEDGE-MEMORY.md), [security](docs/security/THREAT-MODEL.md), [evaluation](docs/evaluation/EVALUATION-STRATEGY.md), [operations](docs/operations/OPERATIONS.md).
