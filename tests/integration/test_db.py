@@ -48,6 +48,7 @@ from retailagent.domain.transfer_execution import (
     payload_digest,
 )
 from retailagent.domain.transfer_planner import PlanningOutcome, TransferProposal
+from retailagent.fixtures.synthetic import SyntheticDataset, checksum, generate
 from retailagent.infrastructure.db import DATABASE_URL_ENV
 from retailagent.infrastructure.db import create_engine as create_async_engine_for
 from retailagent.infrastructure.db.erp_simulator import (
@@ -2003,3 +2004,374 @@ def test_erp_huge_integer_deadline_is_rejected(migrated: OwnedTarget) -> None:
     with pytest.raises(InvalidExecutionRequestError):
         _run(_execute(migrated, _request(proposal), deadline_seconds=10**400))
     assert _state(migrated) == before
+
+
+# --- M2-04 synthetic dataset (issue #24) ---------------------------------------
+# Test-only loader: writes only into this module's owned, identity-verified
+# disposable target. No reset/upsert: any non-empty ERP table is refused.
+
+SYNTHETIC_SCOPE = frozenset({"store-01", "store-02", "store-03", "wh-01"})
+ERP_TABLE_LIST = [table.strip() for table in ERP_TABLES.split(",")]
+
+
+def _load_synthetic(
+    target: OwnedTarget, data: SyntheticDataset, *, fail_before_commit: bool = False
+) -> None:
+    """Insert ``data`` in one SERIALIZABLE transaction or change nothing."""
+    verify_running(_docker, target)  # captured container, labels, loopback port
+    engine = _sync_engine(target)
+    policy = data.policy
+    try:
+        with engine.begin() as conn:
+            heads = conn.execute(text("SELECT version_num FROM alembic_version"))
+            if [row[0] for row in heads] != [HEAD_REVISION]:
+                raise UnsafeTargetError("unexpected migration state")
+            for table in ERP_TABLE_LIST:
+                if conn.execute(
+                    text(f"SELECT EXISTS (SELECT 1 FROM {table})")
+                ).scalar():
+                    raise UnsafeTargetError("ERP tables are not empty")
+            conn.execute(
+                text("INSERT INTO erp_location VALUES (:l, :r)"),
+                [{"l": r.location_id, "r": r.region} for r in data.locations],
+            )
+            conn.execute(
+                text("INSERT INTO erp_inventory VALUES (:l, :s, :o, :r, :v, :t)"),
+                [
+                    {
+                        "l": p.location_id,
+                        "s": p.sku_id,
+                        "o": p.on_hand,
+                        "r": p.reserved,
+                        "v": p.version,
+                        "t": p.observed_at,
+                    }
+                    for p in data.inventory
+                ],
+            )
+            conn.execute(
+                text("INSERT INTO erp_daily_sales VALUES (:l, :s, :d, :u)"),
+                [
+                    {
+                        "l": s.location_id,
+                        "s": s.sku_id,
+                        "d": s.business_date,
+                        "u": s.units,
+                    }
+                    for s in data.daily_sales
+                ],
+            )
+            conn.execute(
+                text("INSERT INTO erp_transfer_policy VALUES (:p, :v, :m, :c, :cur)"),
+                {
+                    "p": policy.policy_id,
+                    "v": policy.version,
+                    "m": policy.minimum_stock_units,
+                    "c": policy.coverage_days,
+                    "cur": policy.currency,
+                },
+            )
+            for donor_region, receiver_region in sorted(
+                policy.allowed_cross_region_pairs
+            ):
+                conn.execute(
+                    text("INSERT INTO erp_policy_region_pair VALUES (:p, :v, :d, :r)"),
+                    {
+                        "p": policy.policy_id,
+                        "v": policy.version,
+                        "d": donor_region,
+                        "r": receiver_region,
+                    },
+                )
+            conn.execute(
+                text(
+                    "INSERT INTO erp_current_policy (policy_id, version) VALUES (:p, :v)"
+                ),
+                {"p": policy.policy_id, "v": policy.version},
+            )
+            conn.execute(
+                text("INSERT INTO erp_route VALUES (:d, :r, :s, :c, :u, :cur, :lead)"),
+                [
+                    {
+                        "d": r.donor_location_id,
+                        "r": r.receiver_location_id,
+                        "s": r.sku_id,
+                        "c": r.capacity_units,
+                        "u": r.unit_cost_minor,
+                        "cur": r.currency,
+                        "lead": r.lead_days,
+                    }
+                    for r in data.routes
+                ],
+            )
+            if fail_before_commit:
+                raise RuntimeError("injected failure before COMMIT")
+    finally:
+        engine.dispose()
+
+
+def _reset_owned_erp(target: OwnedTarget) -> None:
+    """Existing test-only reset, limited to the verified owned fixture."""
+    verify_running(_docker, target)
+    _sql(target, f"TRUNCATE {ERP_TABLES} RESTART IDENTITY")
+
+
+def _table_counts(target: OwnedTarget) -> dict[str, int]:
+    return {
+        table: _sql(target, f"SELECT count(*) FROM {table}")[0][0]
+        for table in ERP_TABLE_LIST
+    }
+
+
+def _synthetic_state(target: OwnedTarget) -> dict[str, Any]:
+    inventory = {
+        (r[0], r[1]): (r[2], r[3], r[4])
+        for r in _sql(
+            target,
+            "SELECT location_id, sku_id, on_hand, reserved, version FROM erp_inventory",
+        )
+    }
+    capacity = {
+        (r[0], r[1]): r[2]
+        for r in _sql(
+            target,
+            "SELECT donor_location_id, sku_id, capacity_remaining_units FROM erp_route",
+        )
+    }
+    in_transit = {
+        r[0]: r[1]
+        for r in _sql(
+            target,
+            "SELECT t.sku_id, sum(l.quantity) FROM erp_transfer_receipt_line l"
+            " JOIN erp_transfer_receipt t USING (receipt_id) GROUP BY t.sku_id",
+        )
+    }
+    return {
+        "inventory": inventory,
+        "capacity": capacity,
+        "receipts": _sql(target, "SELECT count(*) FROM erp_transfer_receipt")[0][0],
+        "in_transit": in_transit,
+    }
+
+
+def _conserved(state: dict[str, Any], sku: str) -> int:
+    on_hand = sum(v[0] for (_, s), v in state["inventory"].items() if s == sku)
+    return int(on_hand + state["in_transit"].get(sku, 0))
+
+
+async def _plan_synthetic(
+    target: OwnedTarget, sku: str, scope: frozenset[str] = SYNTHETIC_SCOPE
+) -> TransferProposal:
+    engine = _engine(target)
+    try:
+        return await plan_from_database(
+            engine,
+            receiver_location_id="store-01",
+            sku_id=sku,
+            as_of_business_date=SYNTHETIC_AS_OF,
+            authorized_location_ids=scope,
+        )
+    finally:
+        await engine.dispose()
+
+
+SYNTHETIC_AS_OF = date(2026, 3, 15)
+SYNTHETIC_COUNTS = {
+    "erp_transfer_receipt_line": 0,
+    "erp_transfer_receipt": 0,
+    "erp_route": 24,
+    "erp_current_policy": 1,
+    "erp_policy_region_pair": 0,
+    "erp_transfer_policy": 1,
+    "erp_daily_sales": 446,
+    "erp_inventory": 32,
+    "erp_location": 4,
+}
+SYNTHETIC_OUTCOMES = {
+    "sku-01": (PlanningOutcome.FULL_ALLOCATION, [("store-02", 20), ("store-03", 10)]),
+    "sku-02": (PlanningOutcome.NO_NEED, []),
+    "sku-03": (PlanningOutcome.PARTIAL_ALLOCATION, [("store-02", 15)]),
+    "sku-04": (PlanningOutcome.INSUFFICIENT_HISTORY, []),
+    "sku-05": (PlanningOutcome.FULL_ALLOCATION, [("store-03", 18)]),
+    "sku-06": (
+        PlanningOutcome.PARTIAL_ALLOCATION,
+        [("store-02", 15), ("store-03", 10)],
+    ),
+    "sku-07": (PlanningOutcome.PARTIAL_ALLOCATION, [("store-02", 10)]),
+    "sku-08": (PlanningOutcome.NO_FEASIBLE_ALLOCATION, []),
+}
+
+
+@pytest.mark.integration
+def test_synthetic_dataset_loads_and_reads_back_exactly(migrated: OwnedTarget) -> None:
+    data = generate()
+    _reset_owned_erp(migrated)
+    started = time.monotonic()
+    _load_synthetic(migrated, data)
+    elapsed = time.monotonic() - started
+    counts = _table_counts(migrated)
+    print(f"[it] synthetic sha256={checksum(data)} load {elapsed:.3f}s counts={counts}")
+    assert counts == SYNTHETIC_COUNTS
+    assert {
+        tuple(r) for r in _sql(migrated, "SELECT location_id, region FROM erp_location")
+    } == {(r.location_id, r.region) for r in data.locations}
+    assert {
+        (r[0], r[1], r[2], r[3], r[4], r[5])
+        for r in _sql(
+            migrated,
+            "SELECT location_id, sku_id, on_hand, reserved, version, observed_at"
+            " FROM erp_inventory",
+        )
+    } == {
+        (p.location_id, p.sku_id, p.on_hand, p.reserved, p.version, p.observed_at)
+        for p in data.inventory
+    }
+    assert {
+        tuple(r)
+        for r in _sql(
+            migrated,
+            "SELECT location_id, sku_id, business_date, units FROM erp_daily_sales",
+        )
+    } == {(s.location_id, s.sku_id, s.business_date, s.units) for s in data.daily_sales}
+    assert {
+        tuple(r)
+        for r in _sql(
+            migrated,
+            "SELECT donor_location_id, receiver_location_id, sku_id,"
+            " capacity_remaining_units, unit_cost_minor, currency, lead_days"
+            " FROM erp_route",
+        )
+    } == {
+        (
+            r.donor_location_id,
+            r.receiver_location_id,
+            r.sku_id,
+            r.capacity_units,
+            r.unit_cost_minor,
+            r.currency,
+            r.lead_days,
+        )
+        for r in data.routes
+    }
+    assert [tuple(r) for r in _sql(migrated, "SELECT * FROM erp_transfer_policy")] == [
+        ("synthetic-transfer", 1, 0, 8, "TRY")
+    ]
+    assert [
+        tuple(r)
+        for r in _sql(migrated, "SELECT policy_id, version FROM erp_current_policy")
+    ] == [("synthetic-transfer", 1)]
+
+
+@pytest.mark.integration
+def test_synthetic_load_refuses_non_empty_tables_without_changes(
+    migrated: OwnedTarget,
+) -> None:
+    # Existing data with a committed receipt must be preserved untouched.
+    _seed(migrated)
+    _run(_execute(migrated, _request(_run(_plan(migrated)))))
+    before = (_table_counts(migrated), _state(migrated))
+    with pytest.raises(UnsafeTargetError, match="not empty"):
+        _load_synthetic(migrated, generate())
+    assert (_table_counts(migrated), _state(migrated)) == before
+    # Reloading the exact fixture is refused too (documented choice).
+    _reset_owned_erp(migrated)
+    _load_synthetic(migrated, generate())
+    loaded = _synthetic_state(migrated)
+    with pytest.raises(UnsafeTargetError, match="not empty"):
+        _load_synthetic(migrated, generate())
+    assert _synthetic_state(migrated) == loaded
+    assert _table_counts(migrated) == SYNTHETIC_COUNTS
+
+
+@pytest.mark.integration
+def test_synthetic_load_failure_rolls_back_everything(migrated: OwnedTarget) -> None:
+    _reset_owned_erp(migrated)
+    empty = dict.fromkeys(ERP_TABLE_LIST, 0)
+    with pytest.raises(RuntimeError, match="injected"):
+        _load_synthetic(migrated, generate(), fail_before_commit=True)
+    assert _table_counts(migrated) == empty
+    data = generate()
+    bad = replace(
+        data, routes=(*data.routes[:-1], replace(data.routes[-1], currency="try"))
+    )
+    with pytest.raises(IntegrityError):
+        _load_synthetic(migrated, bad)  # violates the currency CHECK on the last table
+    assert _table_counts(migrated) == empty
+
+
+@pytest.mark.integration
+def test_synthetic_load_rejects_unverified_targets_and_wrong_migration(
+    migrated: OwnedTarget,
+) -> None:
+    _reset_owned_erp(migrated)
+    impostor = replace(migrated, container_id="0" * 64)
+    with pytest.raises(UnsafeTargetError):
+        _load_synthetic(impostor, generate())
+    assert migrate(_docker, migrated, "downgrade", "0001_baseline").returncode == 0
+    try:
+        with pytest.raises(UnsafeTargetError, match="migration state"):
+            _load_synthetic(migrated, generate())
+    finally:
+        assert migrate(_docker, migrated, "upgrade", "head").returncode == 0
+    assert _table_counts(migrated) == dict.fromkeys(ERP_TABLE_LIST, 0)
+
+
+@pytest.mark.integration
+def test_synthetic_workflow_plans_executes_and_reconciles(
+    migrated: OwnedTarget,
+) -> None:
+    _reset_owned_erp(migrated)
+    _load_synthetic(migrated, generate())
+    for sku, (outcome, lines) in SYNTHETIC_OUTCOMES.items():
+        plan = _run(_plan_synthetic(migrated, sku))
+        assert plan.outcome is outcome, sku
+        assert [(ln.donor_location_id, ln.quantity) for ln in plan.lines] == lines, sku
+    golden = _run(_plan_synthetic(migrated, "sku-01"))
+    assert (golden.initial_risk_units, golden.total_cost_minor) == (30, 3500)
+    # Scope: a reader without store-03 sees a plan without it; no disclosure.
+    narrow = frozenset({"store-01", "store-02"})
+    assert [
+        ln.donor_location_id
+        for ln in _run(_plan_synthetic(migrated, "sku-01", narrow)).lines
+    ] == ["store-02"]
+    before = _synthetic_state(migrated)
+    with pytest.raises(ExecutionScopeError):
+        _run(_execute(migrated, _request(golden, "syn-golden", scope=narrow)))
+    assert _synthetic_state(migrated) == before
+
+    receipt = _run(
+        _execute(migrated, _request(golden, "syn-golden", scope=SYNTHETIC_SCOPE))
+    )
+    after = _synthetic_state(migrated)
+    print(
+        f"[it] synthetic golden receipt={receipt.receipt_id} units={receipt.total_units} cost={receipt.total_cost_minor}"
+    )
+    assert receipt.total_units == 30 and receipt.total_cost_minor == 3500
+    assert after["inventory"][("store-02", "sku-01")] == (80, 0, 2)
+    assert after["inventory"][("store-03", "sku-01")] == (80, 0, 2)
+    assert after["in_transit"] == {"sku-01": 30}
+    assert _conserved(after, "sku-01") == _conserved(before, "sku-01") == 730
+    found = _run(_lookup(migrated, "syn-golden", scope=SYNTHETIC_SCOPE))
+    assert found == receipt
+    assert _run(_lookup(migrated, "syn-golden", scope=narrow)) is None
+    replay = _run(
+        _execute(migrated, _request(golden, "syn-golden", scope=SYNTHETIC_SCOPE))
+    )
+    assert replay == receipt and _synthetic_state(migrated) == after
+
+    # Two proposals from one snapshot: the second is stale after the first.
+    first = _run(_plan_synthetic(migrated, "sku-06"))
+    second = _run(_plan_synthetic(migrated, "sku-06"))
+    assert first == second
+    _run(_execute(migrated, _request(first, "syn-capacity-a", scope=SYNTHETIC_SCOPE)))
+    settled = _synthetic_state(migrated)
+    with pytest.raises(StaleProposalError):
+        _run(
+            _execute(
+                migrated, _request(second, "syn-capacity-b", scope=SYNTHETIC_SCOPE)
+            )
+        )
+    assert _synthetic_state(migrated) == settled
+    assert settled["receipts"] == 2
+    assert settled["capacity"][("store-02", "sku-06")] == 0
+    assert settled["capacity"][("store-03", "sku-06")] == 0

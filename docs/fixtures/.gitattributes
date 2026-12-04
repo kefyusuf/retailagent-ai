@@ -1,0 +1,2 @@
+# Pinned fixture bytes: never convert line endings.
+*.json -text
