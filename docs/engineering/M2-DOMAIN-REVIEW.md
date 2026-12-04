@@ -1,6 +1,6 @@
 # M2 domain review
 
-Status: proposed for owner review. M2 is not closed until the owner accepts this review, PR for M2-04 (issue #24) is merged and the merged-main CI run succeeds. This is component-level evidence for a synthetic fixture, not production readiness or MVP acceptance.
+Status: closed. The owner merged PR #25 (M2-04, reviewed head 884b009, tree 7745b0c) and continued to M3, which issue #26 records as M2 acceptance. Main push run 47360071289 at a5e0b41 (tree 7745b0c, identical to the PR CI tree) succeeded: 707 unit, 76 PostgreSQL integration, audit clean. This is component-level evidence for a synthetic fixture, not production readiness or MVP acceptance.
 
 ## Work items and evidence
 
@@ -10,7 +10,7 @@ Status: proposed for owner review. M2 is not closed until the owner accepts this
 | M2-02 transfer planner and policy | #18 | #19 | 9c1450f | 93a9823 | 47336817081 (success) |
 | M2-03 atomic simulated ERP and idempotency | #20 | #21 | 44c6f79 | d954358 | 47342185979 (success; technical acceptance then on HOLD) |
 | M2-03 remediation (F-M203-01..04) | #22 | #23 | bf9d1e9 | 4859f15 | 47355710141 (success: 681 unit, 71 PostgreSQL integration) |
-| M2-04 synthetic dataset and this review | #24 | see PR for #24 | see PR | not merged | PR run recorded in the PR body |
+| M2-04 synthetic dataset and this review | #24 | #25 | 884b009 | a5e0b41 | 47360071289 (success: 707 unit, 76 PostgreSQL integration; PR run 47358006708) |
 
 ## Synthetic dataset (M2-04)
 
