@@ -2,26 +2,46 @@
 response validation around one injected ``ModelAdapter``.
 
 Order of checks for one call:
-1. Request type, adapter capabilities, model ID, output limit and the
+1. The whole-call deadline starts at gateway entry (absolute, monotonic).
+2. Request type, adapter capabilities, model ID, output limit and the
    external-transfer approval; no dispatch if any fails.
-2. Token reservation (``estimate_reservation``) against the per-call budget
-   and the context limit; no dispatch if it does not fit.
-3. One ``await adapter.generate(request)`` under ``asyncio.timeout_at`` with an
-   absolute monotonic deadline. Expiry is ``TIMEOUT``; a ``TimeoutError`` the
-   adapter raised itself is ``PROVIDER_TIMEOUT``. External cancellation
-   propagates unchanged. No retry, fallback or routing.
-4. Metadata and usage validation, a late-response check, usage reconciliation
-   (overrun is ``BUDGET_EXCEEDED``; missing usage stays unknown), then strict
-   result validation.
+3. Token reservation (``estimate_reservation``) against the per-call budget
+   and the context window (input plus output); no dispatch if it does not fit.
+4. The remaining time is checked; an expired deadline is ``TIMEOUT`` with no
+   dispatch.
+5. One ``await adapter.generate(request)`` under ``asyncio.timeout_at`` for
+   the same deadline. Expiry is ``TIMEOUT``; a ``TimeoutError`` the adapter
+   raised itself is ``PROVIDER_TIMEOUT``. External cancellation propagates
+   unchanged. No retry, fallback or routing.
+6. Metadata and usage validation, usage reconciliation (overrun is
+   ``BUDGET_EXCEEDED``; missing usage stays unknown), then strict result
+   validation.
+7. The deadline is checked again after validation: a result or error produced
+   past the deadline is discarded and reported as ``TIMEOUT``.
 
-Budget limits: the reservation is a synthetic upper-bound heuristic (UTF-8
-bytes / 4 plus fixed overheads), not a tokenizer. A local cap cannot stop a
-provider from consuming tokens that it later reports; the overrun is surfaced,
-not prevented. There is no shared ledger across calls and no money.
+asyncio cannot interrupt synchronous work: a blocking adapter or validator
+delays detection until it yields or returns. The gateway bounds its own work
+(schema subset, size and depth caps) and never returns a late result; it does
+not enforce a hard CPU deadline.
+
+Metadata: pre-dispatch failures carry none. On success, ``elapsed_seconds``
+runs from gateway entry to the end of the adapter call and metadata checks
+(before result validation); on errors it runs to the final deadline check. Once dispatched, every error
+carries metadata with the reservation, the elapsed time and the cost status;
+usage stays ``None`` (``usage_reconciled=False``) unless valid usage was
+reported. Untrusted provider identifiers appear only on successful results.
+
+Budget limits: the reservation is a synthetic heuristic (UTF-8 bytes / 4 of
+every transmitted field plus fixed overheads plus ``max_output_tokens``). It
+is not a tokenizer and is not a proven upper bound for any provider. A local
+cap cannot stop a provider from consuming tokens that it later reports; the
+overrun is surfaced, not prevented. There is no shared ledger across calls and
+no money.
 """
 
 import asyncio
 import json
+import math
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
@@ -49,6 +69,8 @@ from retailagent.models.contract import (
     ToolCall,
     ToolCallsResult,
     Usage,
+    is_utf8,
+    transmitted_parts,
 )
 
 MAX_TOOL_CALLS = 8
@@ -75,15 +97,12 @@ def _tokens(text: str) -> int:
 
 
 def estimate_reservation(request: ModelRequest) -> int:
-    """Synthetic upper-bound token reservation (input estimate + max output)."""
+    """Synthetic token reservation: every transmitted field (roles, content,
+    tool-call IDs, tool names, descriptions and schemas, output name and
+    schema) as UTF-8 bytes / 4, plus fixed overheads, plus max output."""
     total = REQUEST_OVERHEAD_TOKENS + request.max_output_tokens
-    for message in request.messages:
-        total += MESSAGE_OVERHEAD_TOKENS + _tokens(message.content)
-    schemas = [tool.json_schema() for tool in request.tools]
-    if request.output is not None:
-        schemas.append(request.output.json_schema())
-    for schema in schemas:
-        total += _tokens(json.dumps(schema, sort_keys=True, separators=(",", ":")))
+    for part in transmitted_parts(request):
+        total += MESSAGE_OVERHEAD_TOKENS + _tokens(part)
     return total
 
 
@@ -114,6 +133,7 @@ def _optional_label(value: object) -> str | None:
         or not 1 <= len(value) <= MAX_LABEL_LENGTH
         or value != value.strip()
         or not value.isprintable()
+        or not is_utf8(value)
     ):
         raise ModelError(ErrorCode.INVALID_RESPONSE)
     return value
@@ -131,16 +151,11 @@ def _usage(raw: RawModelResponse) -> Usage | None:
 def _finish(value: object) -> FinishReason | None:
     try:
         return FinishReason(value)  # type: ignore[arg-type]
-    except ValueError:
+    except (ValueError, TypeError):
         return None
 
 
-def _strict_json(text: object) -> object:
-    """Standard-library parse with duplicate keys, NaN/Infinity, size and depth
-    rejected. Raises ``ModelError(INVALID_RESPONSE)``."""
-    if not isinstance(text, str) or len(text.encode("utf-8")) > MAX_JSON_BYTES:
-        raise ModelError(ErrorCode.INVALID_RESPONSE)
-
+def _parse_json(text: str) -> object:
     def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
         keys = [key for key, _ in items]
         if len(set(keys)) != len(keys):
@@ -150,17 +165,43 @@ def _strict_json(text: object) -> object:
     def constant(name: str) -> None:
         raise ValueError("non-finite number")
 
+    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
+
+
+def _strict_json(text: object) -> object:
+    """Standard-library parse with invalid UTF-8, unpaired surrogates,
+    duplicate keys, nonfinite numbers, size and depth rejected. Raises
+    ``ModelError(INVALID_RESPONSE)``."""
+    if (
+        not isinstance(text, str)
+        or len(text) > MAX_JSON_BYTES  # cheap character bound first
+        or not is_utf8(text)
+        or len(text.encode("utf-8")) > MAX_JSON_BYTES
+    ):
+        raise ModelError(ErrorCode.INVALID_RESPONSE)
+    parsed = True
     try:
-        value = json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
+        value = _parse_json(text)
     except (ValueError, RecursionError):
-        raise ModelError(ErrorCode.INVALID_RESPONSE) from None
+        parsed = False  # raised below, outside the handler: no __context__
+    if not parsed:
+        raise ModelError(ErrorCode.INVALID_RESPONSE)
     stack: list[tuple[object, int]] = [(value, 1)]
     while stack:
         node, depth = stack.pop()
         if depth > MAX_JSON_DEPTH:
             raise ModelError(ErrorCode.INVALID_RESPONSE)
-        if isinstance(node, dict):
-            stack.extend((child, depth + 1) for child in node.values())
+        if isinstance(node, str):
+            if not is_utf8(node):  # escaped unpaired surrogate
+                raise ModelError(ErrorCode.INVALID_RESPONSE)
+        elif isinstance(node, float):
+            if not math.isfinite(node):  # e.g. 1e999 decodes to inf
+                raise ModelError(ErrorCode.INVALID_RESPONSE)
+        elif isinstance(node, dict):
+            for key, child in node.items():
+                if not is_utf8(key):
+                    raise ModelError(ErrorCode.INVALID_RESPONSE)
+                stack.append((child, depth + 1))
         elif isinstance(node, list):
             stack.extend((child, depth + 1) for child in node)
     return value
@@ -173,7 +214,8 @@ def _validated(schema: type[BaseModel], text: object) -> BaseModel:
     try:
         return schema.model_validate(value, strict=True)
     except ValidationError:
-        raise ModelError(ErrorCode.INVALID_RESPONSE) from None
+        pass
+    raise ModelError(ErrorCode.INVALID_RESPONSE)
 
 
 def _tool_calls(raw: object, request: ModelRequest) -> tuple[ToolCall, ...]:
@@ -191,6 +233,7 @@ def _tool_calls(raw: object, request: ModelRequest) -> tuple[ToolCall, ...]:
             or not 1 <= len(call_id) <= MAX_CALL_ID_LENGTH
             or call_id != call_id.strip()
             or not call_id.isprintable()
+            or not is_utf8(call_id)
             or call_id in seen
         ):
             raise ModelError(ErrorCode.INVALID_RESPONSE)
@@ -235,50 +278,31 @@ def _interpret(
         raw.structured_json is not None
         or not isinstance(text, str)
         or not 1 <= len(text) <= MAX_TEXT_CHARS
+        or not is_utf8(text)
     ):
         raise ModelError(ErrorCode.INVALID_RESPONSE)
     return TextResult(text, metadata)
 
 
-async def call_model(adapter: ModelAdapter, request: ModelRequest) -> ModelResult:
-    """Run exactly one validated model call. Every failure is ``ModelError``."""
-    if not isinstance(request, ModelRequest):
-        raise ModelError(ErrorCode.INVALID_REQUEST)
-    caps = _check_capabilities(adapter.capabilities, request)
-    reserved = estimate_reservation(request)
-    if reserved > request.token_budget:
-        raise ModelError(ErrorCode.BUDGET_DENIED)
-    if reserved - request.max_output_tokens > caps.max_context_tokens:
-        raise ModelError(ErrorCode.UNSUPPORTED_CAPABILITY)
-
-    loop = asyncio.get_running_loop()
-    started = loop.time()
-    deadline = started + request.deadline_seconds
-    budget = asyncio.timeout_at(deadline)
-    try:
-        async with budget:
-            raw = await adapter.generate(request)
-    except TimeoutError:
-        code = ErrorCode.TIMEOUT if budget.expired() else ErrorCode.PROVIDER_TIMEOUT
-        raise ModelError(code) from None
-    except ModelAdapterError as exc:
-        code = exc.code if exc.code in ADAPTER_CODES else ErrorCode.PROVIDER_FAILURE
-        raise ModelError(code) from None
-    except Exception:  # noqa: BLE001 - normalized; provider text never surfaces
-        raise ModelError(ErrorCode.PROVIDER_FAILURE) from None
-    elapsed = loop.time() - started
-
-    if not isinstance(raw, RawModelResponse):
-        raise ModelError(ErrorCode.INVALID_RESPONSE)
-    usage = _usage(raw)
-    metadata = ResponseMetadata(
+def _metadata(
+    request: ModelRequest,
+    caps: ModelCapabilities,
+    reserved: int,
+    elapsed: float,
+    *,
+    finish: FinishReason | None = None,
+    usage: Usage | None = None,
+    provider_request_id: str | None = None,
+    returned_model: str | None = None,
+) -> ResponseMetadata:
+    return ResponseMetadata(
         contract_version=CONTRACT_VERSION,
         request_id=request.request_id,
         adapter_id=caps.adapter_id,
-        provider_request_id=_optional_label(raw.provider_request_id),
+        provider_request_id=provider_request_id,
         requested_model=request.model_id,
-        returned_model=_optional_label(raw.returned_model),
-        finish_reason=_finish(raw.finish_reason),
+        returned_model=returned_model,
+        finish_reason=finish,
         elapsed_seconds=elapsed,
         usage=usage,
         reserved_tokens=reserved,
@@ -287,14 +311,80 @@ async def call_model(adapter: ModelAdapter, request: ModelRequest) -> ModelResul
         if caps.external_data_transfer
         else CostStatus.ZERO_OFFLINE,
     )
+
+
+async def call_model(adapter: ModelAdapter, request: ModelRequest) -> ModelResult:
+    """Run exactly one validated model call. Every failure is ``ModelError``."""
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    if not isinstance(request, ModelRequest):
+        raise ModelError(ErrorCode.INVALID_REQUEST)
+    deadline = started + request.deadline_seconds
+    caps = _check_capabilities(adapter.capabilities, request)
+    reserved = estimate_reservation(request)
+    if reserved > request.token_budget:
+        raise ModelError(ErrorCode.BUDGET_DENIED)
+    if reserved > caps.max_context_tokens:  # window covers input and output
+        raise ModelError(ErrorCode.UNSUPPORTED_CAPABILITY)
     if loop.time() >= deadline:
-        raise ModelError(ErrorCode.TIMEOUT, metadata)  # late: result discarded
-    if usage is not None and (
-        usage.output_tokens > request.max_output_tokens
-        or usage.input_tokens + usage.output_tokens > request.token_budget
-    ):
-        raise ModelError(ErrorCode.BUDGET_EXCEEDED, metadata)
+        raise ModelError(ErrorCode.TIMEOUT)  # expired before dispatch
+
+    budget = asyncio.timeout_at(deadline)
+    failure: ErrorCode | None = None
+    raw: object = None
     try:
-        return _interpret(raw, request, metadata)
+        async with budget:
+            raw = await adapter.generate(request)
+    except TimeoutError:
+        failure = ErrorCode.TIMEOUT if budget.expired() else ErrorCode.PROVIDER_TIMEOUT
+    except ModelAdapterError as exc:
+        failure = exc.code if exc.code in ADAPTER_CODES else ErrorCode.PROVIDER_FAILURE
+    except Exception:  # noqa: BLE001 - normalized; provider text never surfaces
+        failure = ErrorCode.PROVIDER_FAILURE
+    # Raised outside the handler: the provider exception is not kept as context.
+    if failure is not None:
+        meta = _metadata(request, caps, reserved, loop.time() - started)
+        raise ModelError(failure, meta) from None
+
+    usage: Usage | None = None
+    outcome: ModelResult | ErrorCode
+    try:
+        if not isinstance(raw, RawModelResponse):
+            raise ModelError(ErrorCode.INVALID_RESPONSE)
+        usage = _usage(raw)
+        finish = _finish(raw.finish_reason)
+        ids = (
+            _optional_label(raw.provider_request_id),
+            _optional_label(raw.returned_model),
+        )
+        if usage is not None and (
+            usage.output_tokens > request.max_output_tokens
+            or usage.input_tokens + usage.output_tokens > request.token_budget
+            or usage.input_tokens + usage.output_tokens > caps.max_context_tokens
+        ):
+            raise ModelError(ErrorCode.BUDGET_EXCEEDED)
+        meta = _metadata(
+            request,
+            caps,
+            reserved,
+            loop.time() - started,
+            finish=finish,
+            usage=usage,
+            provider_request_id=ids[0],
+            returned_model=ids[1],
+        )
+        outcome = _interpret(raw, request, meta)
     except ModelError as error:
-        raise ModelError(error.code, metadata) from None
+        outcome = error.code
+
+    finished = loop.time()  # one clock read for the late check and elapsed
+    elapsed = finished - started
+    if finished >= deadline:  # late result or error: discarded
+        outcome = ErrorCode.TIMEOUT
+    if isinstance(outcome, ErrorCode):
+        finish_reason = _finish(getattr(raw, "finish_reason", None))
+        meta = _metadata(
+            request, caps, reserved, elapsed, finish=finish_reason, usage=usage
+        )
+        raise ModelError(outcome, meta) from None
+    return outcome

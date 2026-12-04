@@ -3,10 +3,21 @@
 import asyncio
 import json
 import socket
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PlainValidator,
+    SkipValidation,
+    Strict,
+    WithJsonSchema,
+    create_model,
+    field_validator,
+)
 
 from retailagent.models.contract import (
     CONTRACT_VERSION,
@@ -733,3 +744,479 @@ def test_no_network_or_provider_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
         source = open(module.__file__, encoding="utf-8").read()  # noqa: PTH123
         for name in banned:
             assert f"import {name}" not in source and f"from {name}" not in source
+
+
+# --- review 6193173697 regressions ---------------------------------------------
+# F-M301-01: strict, closed schema subset (nested models included).
+
+
+class LooseChild(BaseModel):
+    x: int
+
+
+class IgnoringChild(BaseModel):
+    model_config = ConfigDict(strict=True, extra="ignore")
+    x: int
+
+
+class ClosedChild(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+    x: int
+
+
+class ClosedParentOfLoose(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    inner: LooseChild
+
+
+class NestedArgs(BaseModel):
+    """Supported: nested closed model, list of closed models, optional scalar."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+    child: ClosedChild
+    items: list[ClosedChild]
+    label: str | None = None
+    ratio: float = 0.0
+    kind: Literal["a", "b"] = "a"
+    flag: bool = False
+
+
+def _closed(name: str, **fields: Any) -> type[BaseModel]:
+    return create_model(  # type: ignore[call-overload, no-any-return]
+        name, __config__=ConfigDict(strict=True, extra="forbid"), **fields
+    )
+
+
+class WithValidator(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    x: int
+
+    @field_validator("x", mode="before")
+    @classmethod
+    def coerce(cls, value: object) -> object:
+        return int(value)  # type: ignore[call-overload]
+
+
+UNSUPPORTED_SCHEMAS = [
+    _closed("NestedLoose", child=(LooseChild, ...)),
+    _closed("NestedIgnoring", child=(IgnoringChild, ...)),
+    _closed("GrandchildLoose", child=(ClosedParentOfLoose, ...)),
+    _closed("ListOfLoose", items=(list[LooseChild], ...)),
+    _closed("AnyField", x=(Any, ...)),
+    _closed("OpenMapping", x=(dict[str, int], ...)),
+    _closed("ScalarUnion", x=(int | str, ...)),
+    _closed("NonStrictOverride", x=(Annotated[int, Field(strict=False)], ...)),
+    _closed("LaxOverride", x=(Annotated[int, Strict(False)], ...)),
+    WithValidator,
+    _closed("BeforeOverride", x=(Annotated[int, BeforeValidator(int)], ...)),
+    _closed("PlainOverride", x=(Annotated[int, PlainValidator(lambda v: v)], ...)),
+    _closed("SkipOverride", x=(SkipValidation[int], ...)),
+    _closed(
+        "SchemaOverride", x=(Annotated[int, WithJsonSchema({"type": "string"})], ...)
+    ),
+    _closed(
+        "FieldSchemaExtra", x=(Annotated[int, Field(json_schema_extra={"a": 1})], ...)
+    ),
+    _closed("NestedAnnotatedList", x=(list[Annotated[int, BeforeValidator(int)]], ...)),
+    create_model(  # type: ignore[call-overload]
+        "ConfigSchemaExtra",
+        __config__=ConfigDict(strict=True, extra="forbid", json_schema_extra={"a": 1}),
+        x=(int, ...),
+    ),
+]
+
+
+@pytest.mark.parametrize("schema", UNSUPPORTED_SCHEMAS)
+@pytest.mark.parametrize("kind", ["tool", "output"])
+def test_unsupported_or_permissive_schemas_are_rejected(
+    schema: type[BaseModel], kind: str
+) -> None:
+    with pytest.raises(ModelError) as caught:
+        if kind == "tool":
+            ToolSpec("read_stock", "Read one position.", schema)
+        else:
+            OutputSpec("risk_summary", schema)
+    assert caught.value.code is ErrorCode.INVALID_REQUEST
+
+
+def test_offered_nested_schema_is_closed_at_every_level() -> None:
+    for schema in (
+        ToolSpec("nested", "Nested arguments.", NestedArgs).json_schema(),
+        OutputSpec("nested", NestedArgs).json_schema(),
+    ):
+        objects = [schema, *schema["$defs"].values()]
+        assert all(o["additionalProperties"] is False for o in objects)
+
+
+_NESTED_OK = {"child": {"x": 1}, "items": [{"x": 2}], "ratio": 0.5}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"child": {"x": 1, "actor": "admin"}, "items": []},
+        {"child": {"x": 1}, "items": [{"x": 2, "scope": "all"}]},
+        {"child": {"x": "1"}, "items": []},
+        {"child": {"x": 1}, "items": [], "kind": "c"},
+    ],
+)
+def test_nested_unknown_or_invalid_fields_are_never_accepted(
+    payload: dict[str, Any],
+) -> None:
+    tool = ToolSpec("nested", "Nested arguments.", NestedArgs)
+    tool_model = _model(
+        ScriptStep(_tool_response(RawToolCall("c-1", "nested", json.dumps(payload))))
+    )
+    assert _error(tool_model, _request(tools=(tool,))).code is (
+        ErrorCode.INVALID_RESPONSE
+    )
+    output = OutputSpec("nested", NestedArgs)
+    out_model = _model(
+        ScriptStep(_text(text=None, structured_json=json.dumps(payload)))
+    )
+    assert _error(out_model, _request(output=output)).code is (
+        ErrorCode.INVALID_RESPONSE
+    )
+
+
+def test_supported_nested_schema_validates_in_both_modes() -> None:
+    tool = ToolSpec("nested", "Nested arguments.", NestedArgs)
+    text = json.dumps(_NESTED_OK)
+    result = _call(
+        _model(ScriptStep(_tool_response(RawToolCall("c-1", "nested", text)))),
+        _request(tools=(tool,)),
+    )
+    assert result.calls[0].arguments.child == ClosedChild(x=1)
+    output = OutputSpec("nested", NestedArgs)
+    value = _call(
+        _model(ScriptStep(_text(text=None, structured_json=text))),
+        _request(output=output),
+    ).value
+    assert value.items == [ClosedChild(x=2)] and value.ratio == 0.5
+
+
+# F-M301-02: encoding, nonfinite numbers, exact names, schema-generation errors.
+
+LONE = "\ud800"
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: _request(messages=(Message(Role.USER, "risk " + LONE),)),
+        lambda: _request(request_id="req-" + LONE),
+        lambda: _request(
+            messages=(
+                Message(Role.USER, "hi"),
+                Message(Role.TOOL, "ok", tool_call_id="c-" + LONE),
+            )
+        ),
+        lambda: ToolSpec("read_stock", "Read " + LONE, ReadStockArgs),
+        lambda: ToolSpec("read_stock\n", "Read one position.", ReadStockArgs),
+        lambda: OutputSpec("risk_summary\n", RiskSummary),
+    ],
+)
+def test_invalid_unicode_and_inexact_names_are_invalid_requests(build: Any) -> None:
+    with pytest.raises(ModelError) as caught:
+        build()
+    assert caught.value.code is ErrorCode.INVALID_REQUEST
+
+
+class FloatOut(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    ratio: float
+    name: str = "x"
+
+
+FLOAT_OUT = OutputSpec("ratio_out", FloatOut)
+FLOAT_TOOL = ToolSpec("ratio_tool", "Ratio arguments.", FloatOut)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"ratio": 1e999}',
+        '{"ratio": -1e999}',
+        '{"ratio": 0.5, "name": "\\ud800"}',
+        '{"ratio": 0.5, "\\udfff": 1}',
+        '{"ratio": 0.5, "name": "' + LONE + '"}',
+    ],
+)
+def test_nonfinite_and_surrogate_json_is_an_invalid_response(payload: str) -> None:
+    out = _model(ScriptStep(_text(text=None, structured_json=payload)))
+    assert _error(out, _request(output=FLOAT_OUT)).code is ErrorCode.INVALID_RESPONSE
+    tool = _model(ScriptStep(_tool_response(RawToolCall("c-1", "ratio_tool", payload))))
+    error = _error(tool, _request(tools=(FLOAT_TOOL,)))
+    assert error.code is ErrorCode.INVALID_RESPONSE
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"text": "risk " + LONE},
+        {"provider_request_id": "prov-" + LONE},
+        {"returned_model": "m-" + LONE},
+    ],
+)
+def test_invalid_unicode_in_raw_output_is_an_invalid_response(
+    overrides: dict[str, Any],
+) -> None:
+    model = _model(ScriptStep(_text(**overrides)))
+    assert _error(model, _request()).code is ErrorCode.INVALID_RESPONSE
+
+
+def test_float_schema_accepts_finite_values() -> None:
+    model = _model(ScriptStep(_text(text=None, structured_json='{"ratio": 1e300}')))
+    assert _call(model, _request(output=FLOAT_OUT)).value.ratio == 1e300
+
+
+class ExplodingSchema(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    x: int
+
+    @classmethod
+    def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("schema failure " + CANARY)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: ToolSpec("boom", "Exploding schema.", ExplodingSchema),
+        lambda: OutputSpec("boom", ExplodingSchema),
+    ],
+)
+def test_schema_generation_failure_is_a_safe_invalid_request(build: Any) -> None:
+    with pytest.raises(ModelError) as caught:
+        build()
+    error = caught.value
+    assert error.code is ErrorCode.INVALID_REQUEST
+    assert error.__context__ is None and error.__cause__ is None
+    assert CANARY not in str(error) and CANARY not in repr(error)
+
+
+# F-M301-03: whole-call deadline.
+
+
+def test_deadline_expired_before_dispatch_never_calls_the_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as time_module
+
+    import retailagent.models.gateway as gateway
+
+    original = gateway.estimate_reservation
+
+    def slow_estimate(request: ModelRequest) -> int:
+        time_module.sleep(0.15)  # controlled blocking pre-dispatch work
+        return original(request)
+
+    monkeypatch.setattr(gateway, "estimate_reservation", slow_estimate)
+    model = _model(ScriptStep(_text()))
+    error = _error(model, _request(deadline_seconds=0.1))
+    assert error.code is ErrorCode.TIMEOUT
+    assert model.calls == 0
+
+
+@pytest.mark.parametrize("mode", ["text", "structured", "tools"])
+def test_no_successful_result_after_late_validation(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    import time as time_module
+
+    import retailagent.models.gateway as gateway
+
+    original = gateway._interpret
+
+    def slow_interpret(*args: Any) -> Any:
+        result = original(*args)
+        time_module.sleep(0.15)  # validation completes past the deadline
+        return result
+
+    monkeypatch.setattr(gateway, "_interpret", slow_interpret)
+    payload = '{"sku_id":"sku-01","risk_units":3,"summary_tr":"ok"}'
+    args = '{"location_id":"store-01","sku_id":"sku-01"}'
+    response, request = {
+        "text": (_text(), _request(deadline_seconds=0.1)),
+        "structured": (
+            _text(text=None, structured_json=payload),
+            _request(output=SUMMARY, deadline_seconds=0.1),
+        ),
+        "tools": (
+            _tool_response(RawToolCall("c-1", "read_stock", args)),
+            _request(tools=(READ_STOCK,), deadline_seconds=0.1),
+        ),
+    }[mode]
+    error = _error(_model(ScriptStep(response)), request)
+    assert error.code is ErrorCode.TIMEOUT
+    assert error.metadata is not None
+    assert error.metadata.elapsed_seconds >= 0.1
+
+
+def test_elapsed_time_is_measured_from_gateway_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as time_module
+
+    import retailagent.models.gateway as gateway
+
+    original = gateway.estimate_reservation
+
+    def slow_estimate(request: ModelRequest) -> int:
+        time_module.sleep(0.05)
+        return original(request)
+
+    monkeypatch.setattr(gateway, "estimate_reservation", slow_estimate)
+    result = _call(_model(ScriptStep(_text())), _request(deadline_seconds=5.0))
+    assert result.metadata.elapsed_seconds >= 0.05
+
+
+# F-M301-04: reservation coverage, size limits, context semantics, metadata.
+
+
+def test_reservation_counts_tool_names_descriptions_and_call_ids() -> None:
+    short = ToolSpec("read_stock", "Read.", ReadStockArgs)
+    long_ = ToolSpec("read_stock", "R" * 1024, ReadStockArgs)
+    assert (
+        estimate_reservation(_request(tools=(long_,)))
+        - estimate_reservation(_request(tools=(short,)))
+        >= 1019 // 4
+    )
+    named = ToolSpec("r" * 64, "Read.", ReadStockArgs)
+    assert estimate_reservation(_request(tools=(named,))) > estimate_reservation(
+        _request(tools=(short,))
+    )
+    base = (Message(Role.USER, "hi"),)
+    short_id = _request(messages=(*base, Message(Role.TOOL, "ok", tool_call_id="c")))
+    long_id = _request(
+        messages=(*base, Message(Role.TOOL, "ok", tool_call_id="c" * 64))
+    )
+    assert estimate_reservation(long_id) > estimate_reservation(short_id)
+    out_short = OutputSpec("o", RiskSummary)
+    out_long = OutputSpec("o" * 64, RiskSummary)
+    assert estimate_reservation(_request(output=out_long)) > estimate_reservation(
+        _request(output=out_short)
+    )
+
+
+def test_oversized_schema_is_rejected() -> None:
+    big = _closed("BigSchema", **{f"field_{i:04d}": (int, ...) for i in range(400)})
+    with pytest.raises(ModelError) as caught:
+        OutputSpec("big", big)
+    assert caught.value.code is ErrorCode.INVALID_REQUEST
+    with pytest.raises(ModelError):
+        ToolSpec("big", "Big schema.", big)
+
+
+def test_aggregate_request_size_is_bounded() -> None:
+    # 256 000 characters (within the character cap) but 512 000 UTF-8 bytes.
+    messages = tuple(Message(Role.USER, "ğ" * 32_000) for _ in range(8))
+    with pytest.raises(ModelError) as caught:
+        _request(messages=messages)
+    assert caught.value.code is ErrorCode.INVALID_REQUEST
+
+
+def test_context_limit_covers_input_and_output() -> None:
+    reserved = estimate_reservation(_request())
+    fits = _model(ScriptStep(_text()), max_context_tokens=reserved)
+    assert isinstance(_call(fits, _request()), TextResult)
+    over = _model(ScriptStep(_text()), max_context_tokens=reserved - 1)
+    assert _error(over, _request()).code is ErrorCode.UNSUPPORTED_CAPABILITY
+    assert over.calls == 0
+
+
+def test_reported_usage_above_the_context_window_is_an_overrun() -> None:
+    reserved = estimate_reservation(_request(token_budget=100_000))
+    model = _model(
+        ScriptStep(_text(input_tokens=reserved, output_tokens=1)),
+        max_context_tokens=reserved,
+    )
+    error = _error(model, _request(token_budget=100_000))
+    assert error.code is ErrorCode.BUDGET_EXCEEDED
+    assert error.metadata is not None and error.metadata.usage is not None
+
+
+def _assert_dispatched_unknown(error: ModelError, reserved: int) -> None:
+    meta = error.metadata
+    assert meta is not None
+    assert meta.reserved_tokens == reserved
+    assert meta.usage is None and meta.usage_reconciled is False
+    assert meta.elapsed_seconds >= 0
+    assert meta.cost is CostStatus.ZERO_OFFLINE
+    assert meta.provider_request_id is None and meta.returned_model is None
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RuntimeError("boom " + CANARY),
+        ModelAdapterError(ErrorCode.RATE_LIMITED),
+        TimeoutError(CANARY),
+    ],
+)
+def test_dispatched_failures_keep_safe_metadata(failure: BaseException) -> None:
+    model = _model(ScriptStep(failure))
+    error = _error(model, _request())
+    _assert_dispatched_unknown(error, estimate_reservation(_request()))
+    assert error.__context__ is None  # provider exception is not retained
+
+
+def test_gateway_timeout_keeps_safe_metadata() -> None:
+    async def scenario() -> ModelError:
+        model = _model(ScriptStep(_text(), release=asyncio.Event()))
+        with pytest.raises(ModelError) as caught:
+            await call_model(model, _request(deadline_seconds=0.05))
+        return caught.value
+
+    error = asyncio.run(scenario())
+    assert error.code is ErrorCode.TIMEOUT
+    _assert_dispatched_unknown(error, estimate_reservation(_request()))
+
+
+def test_pre_dispatch_failures_have_no_metadata() -> None:
+    model = _model(ScriptStep(_text()))
+    request = _request(token_budget=estimate_reservation(_request()) - 1)
+    assert _error(model, request).metadata is None
+
+
+def test_malformed_result_keeps_valid_usage() -> None:
+    model = _model(ScriptStep(_text(text=None, input_tokens=40, output_tokens=12)))
+    error = _error(model, _request())
+    assert error.code is ErrorCode.INVALID_RESPONSE
+    assert error.metadata is not None
+    assert error.metadata.usage == Usage(40, 12)
+    assert error.metadata.usage_reconciled is True
+
+
+def test_untrusted_provider_identifiers_never_reach_error_or_log_projection() -> None:
+    tainted = {"provider_request_id": "id-" + CANARY, "returned_model": CANARY}
+    bad = _model(ScriptStep(_text(text=None, **tainted)))
+    error = _error(bad, _request())
+    assert error.metadata is not None
+    assert error.metadata.provider_request_id is None
+    assert error.metadata.returned_model is None
+    assert CANARY not in repr(error.metadata)
+    ok = _call(_model(ScriptStep(_text(**tainted))), _request())
+    meta = ok.metadata
+    assert meta.provider_request_id == "id-" + CANARY  # kept, but untrusted
+    assert CANARY not in repr(meta)
+    assert CANARY not in json.dumps(meta.log_fields())
+    assert meta.log_fields()["request_id"] == "req-0001"
+
+
+class ConstrainedOk(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    a: Annotated[str, Field(pattern=r"^x+$", min_length=1, max_length=3)]
+    b: Annotated[int, Field(ge=0, le=5, multiple_of=1, strict=True)]
+    c: Annotated[float, Field(gt=0, lt=1, allow_inf_nan=False)]
+    d: Annotated[list[int], Field(min_length=1, max_length=2)]
+
+
+def test_constraint_metadata_is_supported() -> None:
+    assert OutputSpec("constrained", ConstrainedOk).json_schema()["required"]
+    assert ToolSpec("constrained", "Constrained.", ConstrainedOk).json_schema()
+
+
+def test_unrecognised_finish_reason_types_are_invalid_responses() -> None:
+    model = _model(ScriptStep(_text(finish_reason=["stop"])))
+    assert _error(model, _request()).code is ErrorCode.INVALID_RESPONSE

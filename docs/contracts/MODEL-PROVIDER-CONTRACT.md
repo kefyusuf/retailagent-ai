@@ -13,10 +13,40 @@ Benchmark same versioned dataset, prompts, tool schemas, seed where supported, a
 - Port: `ModelAdapter` Protocol with a `capabilities` property and `async generate(ModelRequest) -> RawModelResponse`. Adapters normalize transport into `RawModelResponse`, which stays untrusted. The gateway validates everything.
 - Capabilities: text, tool calling and structured output, plus the context limit, the output limit and the external-data-transfer flag. Streaming is rejected in v1, and embeddings stay a separate future port. A request is refused before dispatch for:
   - an unsupported mode or a wrong model ID: `UNSUPPORTED_CAPABILITY`
-  - output or context above the declared limits: `UNSUPPORTED_CAPABILITY`
+  - output above the declared limit, or a reservation (input estimate plus `max_output_tokens`) above `max_context_tokens`: `UNSUPPORTED_CAPABILITY`. The context window covers input and output together.
   - an external-transfer adapter without explicit approval: `DATA_TRANSFER_NOT_APPROVED`
-- Schemas: tool arguments and structured output must be Pydantic v2 models with `strict=True` and `extra="forbid"`. The JSON Schema offered to a model is generated from the same model that validates the data.
-  - Model JSON is parsed by the standard library. Duplicate keys, NaN and Infinity are rejected; the size limit is 16 KiB and the depth limit is 16.
+- Schemas: tool arguments and structured output must fit a closed v1 subset, checked when the `ToolSpec` or `OutputSpec` is built (`INVALID_REQUEST` otherwise).
+  - Every model in the tree, nested ones included, sets `strict=True` and `extra="forbid"` itself. Pydantic does not propagate config to nested models, so a loose nested model would silently drop unknown fields.
+  - Models have no custom validators, serializers or computed fields.
+  - Supported field types:
+    - `str`, `int`, `float`, `bool`
+    - a `Literal` of str, int or bool values
+    - a nested model of the same subset, at most 8 levels deep
+    - `list[T]` of a supported `T`
+    - `T | None`
+
+    Constraint metadata such as `pattern` or `ge` is allowed.
+  - Field metadata is an allowlist: numeric and length constraints, `pattern`, `strict=True` and `allow_inf_nan=False`.
+  - Rejected:
+    - `Any`, mappings, other unions, sets and tuples
+    - `json_schema_extra`
+    - field-level overrides: `strict=False`, `BeforeValidator`, `PlainValidator`, `SkipValidation`, `WithJsonSchema`, and any other metadata not on the allowlist
+  - The offered JSON Schema is generated once, from the same model that validates the data. It is closed (`additionalProperties: false`) at every object level and is at most 8 KiB as canonical JSON. A generation failure is a safe `INVALID_REQUEST`.
+  - Model JSON is parsed by the standard library. The parser rejects:
+    - invalid UTF-8
+    - unpaired surrogates in strings or keys, raw or escaped
+    - duplicate keys
+    - NaN, Infinity and numbers that overflow to infinity (`1e999`)
+
+    The size limit is 16 KiB and the depth limit is 16.
+  - A validated value stays untrusted input for any downstream authorization.
+- Names: `ToolSpec.name` and `OutputSpec.name` are wire names that fully match `[a-z][a-z0-9_]{0,63}`, so a trailing newline is rejected. A naming rule is proposed here but not implemented, and it needs owner approval:
+  - The dotted names in [TOOL-CONTRACT.md](TOOL-CONTRACT.md) (`inventory.get_positions`) remain the logical names.
+  - The wire name replaces each `.` with `__`, so `inventory.get_positions` becomes `inventory__get_positions`.
+  - Logical segments never contain `__`, so the mapping is deterministic and reversible.
+
+  The tool registry that applies this rule belongs to M3-02.
+- Request text: every string must be valid UTF-8, and the request is at most 256 KiB as UTF-8. That covers every transmitted field: roles, content, tool-call IDs, tool names, descriptions and schemas, and the output name and schema.
   - The parsed value is then validated in Pydantic strict Python mode, so there is no int/bool/str coercion.
   - This is not a general JSON Schema 2020-12 validator, and no provider dialect is claimed.
 - Results: `TextResult`, `StructuredResult` or `ToolCallsResult`. Allowed combinations:
@@ -30,15 +60,24 @@ Benchmark same versioned dataset, prompts, tool schemas, seed where supported, a
   | `error` | `PROVIDER_FAILURE` |
 
   Tool calls under any other finish reason are `INVALID_RESPONSE`.
-- Errors: every failure is `ModelError(code, retryable, metadata)` with a fixed message, raised `from None`. Prompts, model output and provider error text are never included. `retryable` is advisory: it is true only for `timeout`, `provider_timeout`, `rate_limited` and `transient`.
-- Deadline: `deadline_seconds` must be finite and in (0, 120], with the range checked before conversion. One `asyncio.timeout_at` covers the adapter call.
-  - Expiry is `TIMEOUT`.
+- Errors: every failure is `ModelError(code, retryable, metadata)` with a fixed message. It is raised outside the exception handler, so the provider exception is neither chained nor kept as `__context__`. Prompts, model output and provider error text are never included. This redaction claim covers the public error projection (`str`, `repr`, `metadata`, `ResponseMetadata.log_fields()`); tracebacks and frame locals must not be serialized. `retryable` is advisory: it is true only for `timeout`, `provider_timeout`, `rate_limited` and `transient`.
+- Deadline: `deadline_seconds` must be finite and in (0, 120], with the range checked before conversion. The whole-call deadline starts at gateway entry.
+  - If it has expired before dispatch, the adapter is not called (`TIMEOUT`).
+  - One `asyncio.timeout_at` for the same deadline covers the adapter call; expiry is `TIMEOUT`.
   - A `TimeoutError` raised by the adapter is `PROVIDER_TIMEOUT`.
-  - A response that arrives after the deadline is discarded as `TIMEOUT`.
+  - The deadline is checked again after normalization and schema validation. A result or error produced late is discarded as `TIMEOUT`; no successful result is returned after the deadline.
   - Caller cancellation propagates.
-- Budget: a per-call reservation is checked against `token_budget` before dispatch; it is denied without invocation (`BUDGET_DENIED`). The reservation is a synthetic estimate (UTF-8 bytes / 4 plus fixed overheads, plus `max_output_tokens`); it is not a tokenizer.
+  - asyncio cannot interrupt synchronous work. Blocking code delays detection until it returns. The gateway bounds its own work, but there is no hard CPU deadline.
+- Budget: a per-call reservation is checked against `token_budget` before dispatch; it is denied without invocation (`BUDGET_DENIED`). The reservation is a synthetic heuristic: UTF-8 bytes / 4 of every transmitted field, plus fixed overheads, plus `max_output_tokens`. It is neither a tokenizer nor a proven upper bound for any provider.
   - Reported usage is validated as exact non-negative ints, with both fields set or both unknown.
-  - Output above `max_output_tokens`, or a total above the budget, is `BUDGET_EXCEEDED`. The usage is still recorded, because a local cap cannot prevent spend a provider has already incurred.
-  - Unknown usage stays `None` with `usage_reconciled=False`.
+  - Output above `max_output_tokens`, or a total above the budget or the context window, is `BUDGET_EXCEEDED`. The usage is still recorded, because a local cap cannot prevent spend a provider has already incurred.
+  - Unknown usage stays `None` with `usage_reconciled=False`; it is never treated as zero.
+- Metadata: a failure before dispatch carries no metadata. After dispatch, every error carries:
+  - the reservation
+  - the time elapsed since gateway entry
+  - the cost status
+  - usage: `None` and unreconciled unless valid usage was reported (for example on an overrun or a malformed result)
+
+  `provider_request_id` and `returned_model` are untrusted provider values. They appear only on successful results, are hidden from `repr` and are excluded from `log_fields()`.
   - Cost is `zero_offline` for offline adapters and `unknown` otherwise. There is no price catalogue and no shared ledger.
 - Deferred to M3-03 (owner gate): a live provider adapter, a real tokenizer, provider limits and the cost policy.
