@@ -117,6 +117,8 @@ class TransferReceipt:
     currency: str
     total_units: int
     total_cost_minor: int
+    # Trusted request observation time (ExecutionRequest.observed_at) recorded
+    # with the commit; not the measured database commit instant.
     committed_at: datetime
     status: str
     lines: tuple[ReceiptLine, ...]

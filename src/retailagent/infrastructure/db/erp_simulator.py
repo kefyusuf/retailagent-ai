@@ -8,9 +8,20 @@ Transaction contract
 --------------------
 - One SERIALIZABLE transaction per attempt on its own connection (SQLAlchemy
   Core, ``AsyncEngine``); no connection or session is shared between attempts
-  or concurrent calls. Each attempt sets ``lock_timeout`` and
-  ``statement_timeout``; the whole call has a wall-clock deadline checked
-  between attempts.
+  or concurrent calls. Connection lifetime is context-managed from checkout
+  through setup, work, COMMIT and cleanup. Each attempt sets ``lock_timeout``
+  and ``statement_timeout``.
+- Whole-call budget: ``asyncio.timeout_at`` covers pool checkout, setup, work,
+  hooks, COMMIT and retries, and no COMMIT is sent once the budget has run out.
+  Expiry before COMMIT is ``ExecutionTimeoutError`` (COMMIT never sent, so
+  nothing committed). Expiry while COMMIT is in flight is
+  ``ExecutionOutcomeUnknownError``. Cleanup after expiry can add a bounded
+  overhead; the return time is not exact under network failure.
+- Cancellation by the caller propagates as ``CancelledError``. If it arrives
+  while COMMIT is in flight, the outcome is unknown; the caller must reconcile
+  with ``get_receipt`` using the same action key. A connection interrupted by
+  cancellation or by a failure during COMMIT is invalidated, not returned to
+  the pool; cleanup failures are attached to the original error as notes.
 - Inside one attempt: idempotency lookup, current policy, locations, inventory,
   sales window, routes and outstanding in-transit units are read; the trusted
   M2-02 plan is recomputed from them and must equal the requested proposal
@@ -20,16 +31,25 @@ Transaction contract
   unique violation of the action-key constraint are retried with a fresh
   transaction, at most ``max_attempts`` times. 55P03 (lock_not_available) and
   57014 (query_canceled, statement timeout) end the call as
-  ``ExecutionTimeoutError``. Any other database error during COMMIT is reported
-  as ``ExecutionOutcomeUnknownError`` and never retried blindly; use
+  ``ExecutionTimeoutError``. Any other failure during COMMIT is reported as
+  ``ExecutionOutcomeUnknownError`` and never retried blindly; use
   ``get_receipt`` to decide.
+- An existing receipt for the actor's key is checked against the caller's
+  current location scope before replay or digest comparison; outside it the
+  call gets the same generic scope denial as an out-of-scope proposal.
+- Receipt lines are returned in canonical Python order
+  ``(unit_cost_minor, donor_location_id)``, independent of database collation.
+- ``committed_at`` is the trusted request observation time
+  (``ExecutionRequest.observed_at``), not the measured database commit instant.
 - Future writers of these tables must use SERIALIZABLE too; SSI guarantees only
   hold among serializable transactions.
 """
 
-import time
-from collections.abc import Awaitable, Callable, Sequence
-from contextlib import suppress
+import asyncio
+import math
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
 
@@ -76,6 +96,32 @@ TIMEOUT_SQLSTATES = frozenset({"55P03", "57014"})
 UNIQUE_VIOLATION = "23505"
 ACTION_KEY_CONSTRAINT = "erp_transfer_receipt_action_key"
 IN_TRANSIT = "in_transit"
+MAX_ATTEMPTS_LIMIT = 10
+MAX_DEADLINE_SECONDS = 300.0
+SCOPE_DENIED = "a location in the request is outside the trusted scope"
+UNKNOWN_OUTCOME = "commit outcome unknown; look the receipt up by action key"
+
+
+@dataclass(slots=True)
+class _Progress:
+    """Whether COMMIT of the current attempt may have reached the server."""
+
+    commit_started: bool = False
+
+
+def _require_budget(max_attempts: object, deadline_seconds: object) -> None:
+    if type(max_attempts) is not int or not 1 <= max_attempts <= MAX_ATTEMPTS_LIMIT:
+        raise InvalidExecutionRequestError(
+            f"max_attempts must be an int from 1 to {MAX_ATTEMPTS_LIMIT}"
+        )
+    if (
+        type(deadline_seconds) not in (int, float)
+        or not math.isfinite(deadline_seconds)  # type: ignore[arg-type]
+        or not 0 < deadline_seconds <= MAX_DEADLINE_SECONDS  # type: ignore[operator]
+    ):
+        raise InvalidExecutionRequestError(
+            f"deadline_seconds must be finite, positive and at most {MAX_DEADLINE_SECONDS}"
+        )
 
 
 async def _noop(stage: str, attempt: int, conn: AsyncConnection) -> None:
@@ -94,22 +140,36 @@ def _is_action_key_race(exc: DBAPIError) -> bool:
     return getattr(diag, "constraint_name", None) == ACTION_KEY_CONSTRAINT
 
 
-async def _begin(engine: AsyncEngine, *, read_only: bool = False) -> AsyncConnection:
-    conn = await engine.connect()
-    conn = await conn.execution_options(isolation_level="SERIALIZABLE")
-    await conn.begin()
-    await conn.execute(text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
-    await conn.execute(text(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'"))
-    if read_only:
-        await conn.execute(text("SET TRANSACTION READ ONLY"))
-    return conn
+async def _discard(conn: AsyncConnection, error: BaseException) -> None:
+    """Invalidate a connection whose protocol state is unknown, so the pool
+    never reuses it. A cleanup failure is recorded on the original error."""
+    try:
+        await conn.invalidate()
+    except Exception as cleanup:  # noqa: BLE001 - reported, never hidden
+        error.add_note(f"connection invalidation failed: {type(cleanup).__name__}")
 
 
-async def _close(conn: AsyncConnection) -> None:
-    with suppress(Exception):
-        await conn.rollback()
-    with suppress(Exception):
-        await conn.close()
+@asynccontextmanager
+async def _serializable(
+    engine: AsyncEngine, *, read_only: bool = False
+) -> AsyncIterator[AsyncConnection]:
+    """SERIALIZABLE transaction on a context-managed connection. Normal exit
+    and ordinary errors roll back and return the connection to the pool;
+    cancellation invalidates it, because a statement may have been in flight."""
+    async with engine.connect() as conn:
+        try:
+            await conn.execution_options(isolation_level="SERIALIZABLE")
+            await conn.begin()
+            await conn.execute(text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
+            await conn.execute(
+                text(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'")
+            )
+            if read_only:
+                await conn.execute(text("SET TRANSACTION READ ONLY"))
+            yield conn
+        except asyncio.CancelledError as exc:
+            await _discard(conn, exc)
+            raise
 
 
 async def _load_plan(
@@ -245,8 +305,7 @@ async def plan_from_database(
     """Read-only trusted plan from current authoritative rows (no writes)."""
     if receiver_location_id not in authorized_location_ids:
         raise ExecutionScopeError("receiver is outside the trusted scope")
-    conn = await _begin(engine, read_only=True)
-    try:
+    async with _serializable(engine, read_only=True) as conn:
         return await _load_plan(
             conn,
             receiver_location_id=receiver_location_id,
@@ -254,8 +313,6 @@ async def plan_from_database(
             as_of=as_of_business_date,
             scope=authorized_location_ids,
         )
-    finally:
-        await _close(conn)
 
 
 async def _receipt_by_key(
@@ -276,7 +333,7 @@ async def _receipt_by_key(
         text(
             "SELECT donor_location_id, donor_snapshot_version, quantity, unit_cost_minor,"
             " line_cost_minor, lead_days FROM erp_transfer_receipt_line"
-            " WHERE receipt_id = :r ORDER BY unit_cost_minor, donor_location_id"
+            " WHERE receipt_id = :r"
         ),
         {"r": row.receipt_id},
     )
@@ -299,7 +356,12 @@ async def _receipt_by_key(
         total_cost_minor=row.total_cost_minor,
         committed_at=row.committed_at,
         status=row.status,
-        lines=tuple(ReceiptLine(**dict(line._mapping)) for line in lines),
+        lines=tuple(
+            sorted(
+                (ReceiptLine(**dict(line._mapping)) for line in lines),
+                key=lambda line: (line.unit_cost_minor, line.donor_location_id),
+            )
+        ),
     )
 
 
@@ -321,11 +383,8 @@ async def get_receipt(
 ) -> TransferReceipt | None:
     """Committed receipt for this actor's key, or ``None`` (also when any
     involved location is outside the scope, so nothing leaks)."""
-    conn = await _begin(engine, read_only=True)
-    try:
+    async with _serializable(engine, read_only=True) as conn:
         receipt = await _receipt_by_key(conn, actor_issuer, actor_subject, action_key)
-    finally:
-        await _close(conn)
     if receipt is None or not _in_scope(receipt, authorized_location_ids):
         return None
     return receipt
@@ -337,21 +396,25 @@ async def _attempt(
     digest: str,
     attempt: int,
     hook: Hook,
+    deadline: float,
+    progress: "_Progress",
 ) -> TransferReceipt:
+    progress.commit_started = False
     proposal = request.proposal
-    conn = await _begin(engine)
-    try:
+    async with _serializable(engine) as conn:
         existing = await _receipt_by_key(
             conn, request.actor_issuer, request.actor_subject, request.action_key
         )
         if existing is not None:
+            # Scope first: a caller who cannot see every involved location
+            # learns nothing about the key, not even that it is taken.
+            if not _in_scope(existing, request.authorized_location_ids):
+                raise ExecutionScopeError(SCOPE_DENIED)
             if existing.payload_digest != digest:
                 raise IdempotencyConflictError(
                     "action key already used for another payload"
                 )
-            await conn.commit()
-            await _close(conn)
-            return existing
+            return existing  # read-only replay: the context rolls back
 
         plan = await _load_plan(
             conn,
@@ -484,20 +547,28 @@ async def _attempt(
             ],
         )
         await hook("before_commit", attempt, conn)
-    except BaseException:
-        await _close(conn)
-        raise
 
-    try:
-        await conn.commit()
-    except DBAPIError as exc:
-        await _close(conn)
-        if _sqlstate(exc) in RETRYABLE_SQLSTATES or _is_action_key_race(exc):
-            raise  # PostgreSQL rolled the transaction back: safe to retry.
-        raise ExecutionOutcomeUnknownError(
-            "commit outcome unknown; look the receipt up by action key"
-        ) from None
-    await _close(conn)
+        if asyncio.get_running_loop().time() >= deadline:
+            # The budget ran out while the loop was busy; COMMIT is not sent.
+            raise ExecutionTimeoutError(
+                "operation deadline exceeded; nothing committed"
+            )
+        progress.commit_started = True
+        try:
+            await conn.commit()
+        except DBAPIError as exc:
+            if _sqlstate(exc) in RETRYABLE_SQLSTATES or _is_action_key_race(exc):
+                progress.commit_started = False
+                raise  # PostgreSQL reported the rollback: safe to retry.
+            await _discard(conn, exc)
+            raise ExecutionOutcomeUnknownError(UNKNOWN_OUTCOME) from None
+        except asyncio.CancelledError as exc:
+            await _discard(conn, exc)
+            exc.add_note(UNKNOWN_OUTCOME)
+            raise  # caller or service deadline; the latter maps to unknown
+        except Exception as exc:
+            await _discard(conn, exc)
+            raise ExecutionOutcomeUnknownError(UNKNOWN_OUTCOME) from None
     return TransferReceipt(
         receipt_id=receipt_id,
         actor_issuer=request.actor_issuer,
@@ -526,9 +597,7 @@ def _require_scope(request: ExecutionRequest) -> None:
     involved = {proposal.receiver_location_id}
     involved.update(line.donor_location_id for line in proposal.lines)
     if not involved <= request.authorized_location_ids:
-        raise ExecutionScopeError(
-            "a location in the proposal is outside the trusted scope"
-        )
+        raise ExecutionScopeError(SCOPE_DENIED)
 
 
 async def execute_transfer(
@@ -541,26 +610,41 @@ async def execute_transfer(
 ) -> TransferReceipt:
     """Apply a proposal atomically and idempotently; returns only after COMMIT."""
     validate_request(request)
+    _require_budget(max_attempts, deadline_seconds)
     _require_scope(request)
     digest = payload_digest(request.proposal)
     step: Hook = hook or _noop
-    deadline = time.monotonic() + deadline_seconds
-    for attempt in range(1, max_attempts + 1):
-        if attempt > 1 and time.monotonic() > deadline:
-            break
-        try:
-            return await _attempt(engine, request, digest, attempt, step)
-        except DBAPIError as exc:
-            state = _sqlstate(exc)
-            if state in RETRYABLE_SQLSTATES or _is_action_key_race(exc):
-                await step(f"retry:{state}", attempt, _NO_CONNECTION)
-                continue
-            if state in TIMEOUT_SQLSTATES:
-                raise ExecutionTimeoutError("lock or statement timeout") from None
+    progress = _Progress()
+    deadline = asyncio.get_running_loop().time() + deadline_seconds
+    budget = asyncio.timeout_at(deadline)
+    try:
+        async with budget:
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    return await _attempt(
+                        engine, request, digest, attempt, step, deadline, progress
+                    )
+                except DBAPIError as exc:
+                    state = _sqlstate(exc)
+                    if state in RETRYABLE_SQLSTATES or _is_action_key_race(exc):
+                        await step(f"retry:{state}", attempt, _NO_CONNECTION)
+                        continue
+                    if state in TIMEOUT_SQLSTATES:
+                        raise ExecutionTimeoutError(
+                            "lock or statement timeout"
+                        ) from None
+                    raise
+            raise ExecutionRetryExhaustedError(
+                "serialization conflicts persisted; nothing committed"
+            )
+    except TimeoutError:
+        if not budget.expired():
             raise
-    raise ExecutionRetryExhaustedError(
-        "serialization conflicts persisted; nothing committed"
-    )
+        if progress.commit_started:
+            raise ExecutionOutcomeUnknownError(UNKNOWN_OUTCOME) from None
+        raise ExecutionTimeoutError(
+            "operation deadline exceeded; nothing committed"
+        ) from None
 
 
 _NO_CONNECTION: Any = None

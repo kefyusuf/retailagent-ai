@@ -38,6 +38,7 @@ from retailagent.domain.transfer_execution import (
     ExecutionRequest,
     ExecutionRetryExhaustedError,
     ExecutionScopeError,
+    ExecutionTimeoutError,
     IdempotencyConflictError,
     InvalidExecutionRequestError,
     StaleProposalError,
@@ -1471,12 +1472,20 @@ def test_erp_concurrent_same_key_different_payload_conflicts(
     migrated: OwnedTarget,
 ) -> None:
     _seed(migrated)
-    full = _run(_plan(migrated))
-    narrow_scope = frozenset({"store-r", "store-a"})
-    partial = _run(_plan(migrated, narrow_scope))
-    results, trace = _run(
-        _race(migrated, _request(full), _request(partial, scope=narrow_scope))
+    _sql(
+        migrated,
+        "INSERT INTO erp_policy_region_pair VALUES "
+        "('synthetic-transfer', 3, 'ege', 'marmara')",
     )
+    full = _run(_plan(migrated))
+    # Since issue #22 (F-M203-03) a caller whose scope does not cover the
+    # existing receipt gets a generic scope denial, not a conflict. The second
+    # caller therefore has a wider scope that covers the first receipt, and a
+    # different authoritative plan (cross-region donor store-c).
+    wide = FULL_SCOPE | {"store-c"}
+    other = _run(_plan(migrated, wide))
+    assert payload_digest(other) != payload_digest(full)
+    results, trace = _run(_race(migrated, _request(full), _request(other, scope=wide)))
     assert _overlapped(trace)
     assert isinstance(results[0], TransferReceipt)
     assert isinstance(results[1], IdempotencyConflictError)
@@ -1532,3 +1541,351 @@ def test_erp_competing_keys_same_receiver_different_donors(
     after = _state(migrated)
     assert after["receipts"] == 1
     assert after["in_transit"] in (20, 30)  # never 50: no overfill of the receiver
+
+
+# --- M2-03 remediation (issue #22) -------------------------------------------
+# Failures below are injected in-process (patched AsyncConnection.commit, engine
+# events, hooks); they simulate interruption and are not real network faults,
+# except where pg_terminate_backend is used.
+
+
+async def _with_engine[T](
+    target: OwnedTarget, body: Callable[[Any], Awaitable[T]]
+) -> T:
+    engine = _engine(target)
+    try:
+        return await body(engine)
+    finally:
+        await engine.dispose()
+
+
+def _patch_commit(
+    monkeypatch: pytest.MonkeyPatch, wrapper: Callable[[Any, Any], Awaitable[None]]
+) -> None:
+    """Replace AsyncConnection.commit; ``wrapper(real_commit, conn)``."""
+    from sqlalchemy.ext.asyncio import AsyncConnection
+
+    real = AsyncConnection.commit
+
+    async def patched(self: Any) -> None:
+        await wrapper(lambda: real(self), self)
+
+    monkeypatch.setattr(AsyncConnection, "commit", patched)
+
+
+@pytest.mark.integration
+def test_erp_setup_failure_after_checkout_returns_the_connection(
+    migrated: OwnedTarget,
+) -> None:
+    from sqlalchemy import event
+
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    before = _state(migrated)
+
+    async def body(engine: Any) -> tuple[int, int]:
+        def fail_begin(conn: Any) -> None:
+            raise RuntimeError("injected setup failure")
+
+        event.listen(engine.sync_engine, "begin", fail_begin)
+        with pytest.raises(RuntimeError, match="injected setup failure"):
+            await execute_transfer(engine, _request(proposal))
+        leaked = engine.sync_engine.pool.checkedout()
+        event.remove(engine.sync_engine, "begin", fail_begin)
+        receipt = await execute_transfer(engine, _request(proposal))  # pool reuse
+        return leaked, receipt.total_units
+
+    leaked, units = _run(_with_engine(migrated, body))
+    assert leaked == 0
+    assert units == 30
+    assert _state(migrated)["receipts"] == 1
+    assert before["receipts"] == 0
+
+
+@pytest.mark.integration
+def test_erp_external_cancellation_before_commit_rolls_back(
+    migrated: OwnedTarget,
+) -> None:
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    before = _state(migrated)
+
+    async def body(engine: Any) -> int:
+        async def cancel(stage: str, attempt: int, conn: Any) -> None:
+            if stage == "before_commit":
+                task = asyncio.current_task()
+                assert task is not None
+                task.cancel()
+                await asyncio.sleep(0)
+
+        with pytest.raises(asyncio.CancelledError):
+            await execute_transfer(engine, _request(proposal), hook=cancel)
+        task = asyncio.current_task()
+        assert task is not None
+        task.uncancel()  # the test itself consumed the cancellation
+        return int(engine.sync_engine.pool.checkedout())
+
+    assert _run(_with_engine(migrated, body)) == 0
+    assert _state(migrated) == before
+    assert _run(_lookup(migrated, "transfer-0001")) is None
+
+
+@pytest.mark.integration
+def test_erp_external_cancellation_during_commit_is_propagated_and_reconciled(
+    migrated: OwnedTarget, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """COMMIT completes on the server, then the caller's task is cancelled
+    before the result is observed: cancellation propagates, the connection is
+    not leaked, nothing is retried, and the caller reconciles by key."""
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+
+    async def commit_then_cancel(real: Any, conn: Any) -> None:
+        await real()
+        raise asyncio.CancelledError
+
+    async def body(engine: Any) -> int:
+        _patch_commit(monkeypatch, commit_then_cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await execute_transfer(engine, _request(proposal))
+        monkeypatch.undo()
+        return int(engine.sync_engine.pool.checkedout())
+
+    assert _run(_with_engine(migrated, body)) == 0
+    after = _state(migrated)
+    assert after["receipts"] == 1 and after["in_transit"] == 30
+    found = _run(_lookup(migrated, "transfer-0001"))
+    assert found is not None
+    assert _run(_execute(migrated, _request(proposal))) == found  # replay
+    assert _state(migrated) == after
+
+
+@pytest.mark.integration
+def test_erp_non_dbapi_commit_interruption_is_unknown_outcome(
+    migrated: OwnedTarget, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    before = _state(migrated)
+
+    async def broken(real: Any, conn: Any) -> None:
+        raise RuntimeError("injected interruption while awaiting COMMIT")
+
+    async def body(engine: Any) -> tuple[int, int]:
+        _patch_commit(monkeypatch, broken)
+        with pytest.raises(ExecutionOutcomeUnknownError):
+            await execute_transfer(engine, _request(proposal))
+        leaked = engine.sync_engine.pool.checkedout()
+        monkeypatch.undo()
+        # Explicit reconciliation: lookup first, then a deliberate retry.
+        assert (
+            await get_receipt(
+                engine,
+                actor_issuer=ISSUER,
+                actor_subject="planner-service",
+                action_key="transfer-0001",
+                authorized_location_ids=FULL_SCOPE,
+            )
+            is None
+        )
+        receipt = await execute_transfer(engine, _request(proposal))
+        return leaked, receipt.total_units
+
+    leaked, units = _run(_with_engine(migrated, body))
+    assert leaked == 0
+    assert units == 30
+    assert before["receipts"] == 0 and _state(migrated)["receipts"] == 1
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"deadline_seconds": 0},
+        {"deadline_seconds": -1.0},
+        {"deadline_seconds": float("nan")},
+        {"deadline_seconds": float("inf")},
+        {"max_attempts": 0},
+        {"max_attempts": True},
+        {"max_attempts": 1000},
+    ],
+    ids=lambda o: f"{next(iter(o))}={next(iter(o.values()))}",
+)
+def test_erp_invalid_budget_is_rejected_before_any_work(
+    migrated: OwnedTarget, overrides: dict[str, Any]
+) -> None:
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    before = _state(migrated)
+    with pytest.raises(InvalidExecutionRequestError):
+        _run(_execute(migrated, _request(proposal), **overrides))
+    assert _state(migrated) == before
+
+
+@pytest.mark.integration
+def test_erp_deadline_bounds_a_single_long_attempt(migrated: OwnedTarget) -> None:
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    before = _state(migrated)
+
+    async def slow(stage: str, attempt: int, conn: Any) -> None:
+        if stage == "after_first_donor_update":
+            await asyncio.sleep(3)
+
+    async def body(engine: Any) -> tuple[float, int]:
+        started = time.monotonic()
+        with pytest.raises(ExecutionTimeoutError):
+            await execute_transfer(
+                engine, _request(proposal), hook=slow, deadline_seconds=0.5
+            )
+        return time.monotonic() - started, int(engine.sync_engine.pool.checkedout())
+
+    elapsed, leaked = _run(_with_engine(migrated, body))
+    print(f"[it] single long attempt: deadline 0.5s, elapsed {elapsed:.3f}s")
+    assert elapsed < 2.0
+    assert leaked == 0
+    assert _state(migrated) == before
+    assert _run(_lookup(migrated, "transfer-0001")) is None
+
+
+@pytest.mark.integration
+def test_erp_no_commit_after_the_budget_expired(migrated: OwnedTarget) -> None:
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    before = _state(migrated)
+
+    async def overrun(stage: str, attempt: int, conn: Any) -> None:
+        if stage == "before_commit":
+            time.sleep(0.6)  # blocks the loop: the timer cannot fire first
+
+    with pytest.raises(ExecutionTimeoutError):
+        _run(_execute(migrated, _request(proposal), hook=overrun, deadline_seconds=0.5))
+    assert _state(migrated) == before
+    assert _run(_lookup(migrated, "transfer-0001")) is None
+
+
+@pytest.mark.integration
+def test_erp_deadline_stops_retries_before_attempts_run_out(
+    migrated: OwnedTarget,
+) -> None:
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    before = _state(migrated)
+    attempts: list[int] = []
+
+    async def conflict(stage: str, attempt: int, conn: Any) -> None:
+        if stage == "after_first_donor_update":
+            attempts.append(attempt)
+            await asyncio.sleep(0.4)
+            raise _serialization_error("40001")
+
+    started = time.monotonic()
+    with pytest.raises(ExecutionTimeoutError):
+        _run(
+            _execute(
+                migrated,
+                _request(proposal),
+                hook=conflict,
+                max_attempts=10,
+                deadline_seconds=1.0,
+            )
+        )
+    elapsed = time.monotonic() - started
+    print(f"[it] retry budget: attempts {attempts}, elapsed {elapsed:.3f}s")
+    assert 1 < len(attempts) < 10
+    assert _state(migrated) == before
+
+
+@pytest.mark.integration
+def test_erp_deadline_during_commit_is_unknown_not_rollback(
+    migrated: OwnedTarget, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+
+    async def hang(real: Any, conn: Any) -> None:
+        await asyncio.sleep(5)  # COMMIT "in flight" when the budget expires
+        await real()
+
+    async def body(engine: Any) -> tuple[float, int]:
+        _patch_commit(monkeypatch, hang)
+        started = time.monotonic()
+        with pytest.raises(ExecutionOutcomeUnknownError):
+            await execute_transfer(engine, _request(proposal), deadline_seconds=1.0)
+        elapsed = time.monotonic() - started
+        monkeypatch.undo()
+        return elapsed, int(engine.sync_engine.pool.checkedout())
+
+    elapsed, leaked = _run(_with_engine(migrated, body))
+    print(f"[it] deadline during commit: elapsed {elapsed:.3f}s")
+    assert elapsed < 3.0
+    assert leaked == 0
+    # Here COMMIT was never sent, so lookup finds nothing; the caller decides.
+    assert _run(_lookup(migrated, "transfer-0001")) is None
+
+
+@pytest.mark.integration
+def test_erp_reduced_scope_cannot_probe_an_existing_key(
+    migrated: OwnedTarget,
+) -> None:
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    reduced = frozenset({"store-r", "store-a"})
+    changed = _run(_plan(migrated, reduced))  # valid, inside the reduced scope
+    first = _run(_execute(migrated, _request(proposal)))
+    after = _state(migrated)
+    assert {ln.donor_location_id for ln in changed.lines} <= reduced
+    # Changed payload fully inside the reduced scope: generic scope denial, not
+    # an idempotency conflict that would reveal the key is taken.
+    with pytest.raises(ExecutionScopeError) as denied:
+        _run(_execute(migrated, _request(changed, scope=reduced)))
+    with pytest.raises(ExecutionScopeError) as replay:
+        _run(_execute(migrated, _request(proposal, scope=reduced)))
+    assert str(denied.value) == str(replay.value)
+    assert _run(_lookup(migrated, "transfer-0001", scope=reduced)) is None
+    # Full scope: conflict and replay unchanged; the key stays reserved.
+    with pytest.raises(IdempotencyConflictError):
+        _run(_execute(migrated, _request(changed)))
+    assert _run(_execute(migrated, _request(proposal))) == first
+    assert _state(migrated) == after
+
+
+@pytest.mark.integration
+def test_erp_receipt_line_order_is_canonical_not_collation(
+    migrated: OwnedTarget,
+) -> None:
+    # Equal cost; Python code-point order puts "Store-z" before "store-a",
+    # linguistic collations usually put it after.
+    _seed(migrated, routes=[("store-a", 1000, 100, 2), ("store-b", 1000, 150, 2)])
+    _sql(migrated, "INSERT INTO erp_location VALUES ('Store-z', 'marmara')")
+    _sql(
+        migrated,
+        "INSERT INTO erp_inventory SELECT 'Store-z', sku_id, on_hand, reserved,"
+        " version, observed_at FROM erp_inventory WHERE location_id = 'store-b'",
+    )
+    _sql(
+        migrated,
+        "INSERT INTO erp_daily_sales SELECT 'Store-z', sku_id, business_date, units"
+        " FROM erp_daily_sales WHERE location_id = 'store-b'",
+    )
+    _sql(
+        migrated,
+        "INSERT INTO erp_route VALUES ('Store-z', 'store-r', :s, 10, 100, 'TRY', 2)",
+        s=ERP_SKU,
+    )
+    scope = FULL_SCOPE | {"Store-z"}
+    proposal = _run(_plan(migrated, scope))
+    assert [ln.donor_location_id for ln in proposal.lines] == ["Store-z", "store-a"]
+    db_order = [
+        r[0]
+        for r in _sql(
+            migrated,
+            "SELECT unnest(ARRAY['Store-z', 'store-a']) AS d ORDER BY d",
+        )
+    ]
+    print(f"[it] database text order: {db_order}")
+    first = _run(_execute(migrated, _request(proposal, scope=scope)))
+    found = _run(_lookup(migrated, "transfer-0001", scope=scope))
+    replay = _run(_execute(migrated, _request(proposal, scope=scope)))
+    assert [ln.donor_location_id for ln in first.lines] == ["Store-z", "store-a"]
+    assert first == found == replay
