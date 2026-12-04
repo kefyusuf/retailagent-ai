@@ -3,7 +3,7 @@
 Production-oriented agentic AI for retail inventory operations. An independent portfolio project using synthetic data and simulated enterprise systems; no affiliation with LC Waikiki and no access to its systems.
 
 ## Status
-Foundation v0.1 — proposed design, not a working application. No tests, cloud deployment, model benchmarks or production claims yet. The first implementation gate is M0 approval, then M1.
+Foundation v0.1 with an API skeleton only (M1-02): installable package and a FastAPI app exposing liveness/readiness probes and RFC 9457 problem details. No business endpoints, database, agents, cloud deployment, model benchmarks or production claims yet.
 
 ## Flagship workflow
 Identify seven-day stockout risks for a region, propose feasible transfers with policy citations, obtain an authorized human approval, execute in a simulated ERP, and independently reconcile the resulting transfer. Deterministic code owns business arithmetic, authorization and side effects; LLMs interpret and coordinate.
@@ -35,3 +35,11 @@ uv run --locked ruff format --check .
 uv run --locked mypy src
 uv build
 ```
+
+Run the API locally (loopback only):
+
+```text
+uv run --locked uvicorn retailagent.api.app:create_app --factory --host 127.0.0.1 --port 8000
+```
+
+`GET /health/live` reports that the process responds. `GET /health/ready` reports only that application startup completed; it checks no external dependency yet (database readiness arrives with M1-03).
