@@ -207,7 +207,9 @@ def _call(wire: str = POSITIONS, arguments: Any = None, call_id: str = "c-1") ->
     return ToolCall(call_id=call_id, name=wire, arguments=arguments)
 
 
-async def _dispatch_async(call: Any, **kw: Any) -> ToolResult:
+async def _dispatch_async(
+    call: Any, registry: ToolRegistry | None = None, **kw: Any
+) -> ToolResult:
     values: dict[str, Any] = {
         "identity": _identity(),
         "policy": Policy(),
@@ -217,7 +219,7 @@ async def _dispatch_async(call: Any, **kw: Any) -> ToolResult:
         "deadline_seconds": 5.0,
     }
     values.update(kw)
-    return await dispatch_tool_call(_registry(), call, **values)
+    return await dispatch_tool_call(registry or _registry(), call, **values)
 
 
 def _dispatch(call: Any, **kw: Any) -> ToolResult:
@@ -942,3 +944,289 @@ def test_evidence_projection_is_minimal_and_deterministic() -> None:
     denied = _error(_call(), policy=Policy(None))
     assert denied.evidence is not None
     assert denied.evidence.log_fields()["status"] == "denied"
+
+
+# --- review 6197113063 regressions -----------------------------------------------
+# F-M302-01: malformed ToolCall names are normalized before any lookup.
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        [],
+        {},
+        {"a": 1},
+        None,
+        7,
+        b"inventory__get_positions",
+        "x" * 10_000,
+        "inventory___get_positions",
+        "Inventory__get_positions",
+        "",
+    ],
+)
+def test_malformed_tool_names_are_unknown_without_backend_calls(name: Any) -> None:
+    backend = FakeBackend()
+    call = ToolCall(
+        "c-1", name, GetPositionsInput(location_id="store-01", sku_id="sku-01")
+    )
+    error = _error(call, backend=backend, offered=WIRES | {"inventory___get_positions"})
+    assert error.code is ToolErrorCode.UNKNOWN_TOOL and backend.calls == []
+    assert error.evidence is not None and error.evidence.tool is None
+
+
+def test_oversized_argument_is_rejected_before_serialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import retailagent.tools.dispatch as dispatch
+
+    def no_serialization(value: object) -> str:
+        raise AssertionError("serialized an oversized argument")
+
+    monkeypatch.setattr(dispatch, "_canonical", no_serialization)
+    backend = FakeBackend()
+    huge = GetPositionsInput.model_construct(
+        location_id="store-01", sku_id="x" * 1_000_000
+    )
+    error = _error(_call(POSITIONS, huge), backend=backend)
+    assert error.code is ToolErrorCode.INVALID_ARGUMENTS and backend.calls == []
+
+
+# F-M302-02: simulation outcome and risk invariants.
+
+
+def _plan_of(
+    outcome: PlanningOutcome,
+    initial: Any,
+    lines: tuple[TransferLine, ...],
+    remaining: Any,
+) -> TransferProposal:
+    return replace(
+        _proposal(lines=lines or (_line("store-02", 1, 1),)),
+        outcome=outcome,
+        initial_risk_units=initial,
+        lines=lines,
+        total_units=sum(ln.quantity for ln in lines),
+        total_cost_minor=sum(ln.line_cost_minor for ln in lines),
+        remaining_risk_units=remaining,
+    )
+
+
+GOLDEN_LINES = (_line("store-02", 20, 100), _line("store-03", 10, 150))
+F, P, N, NN, IH = (
+    PlanningOutcome.FULL_ALLOCATION,
+    PlanningOutcome.PARTIAL_ALLOCATION,
+    PlanningOutcome.NO_FEASIBLE_ALLOCATION,
+    PlanningOutcome.NO_NEED,
+    PlanningOutcome.INSUFFICIENT_HISTORY,
+)
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        _plan_of(F, 30, GOLDEN_LINES, 0),
+        _plan_of(P, 40, GOLDEN_LINES, 10),
+        _plan_of(N, 30, (), 30),
+        _plan_of(NN, 0, (), 0),
+        _plan_of(IH, None, (), None),
+    ],
+)
+def test_every_consistent_outcome_is_released(plan: TransferProposal) -> None:
+    result = _dispatch(_call(SIMULATE), backend=FakeBackend(simulate_transfer=plan))
+    assert result.output.outcome == plan.outcome.value
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        _plan_of(F, 30, GOLDEN_LINES, 30),  # remaining mismatch
+        _plan_of(NN, 30, GOLDEN_LINES, 0),  # no need with lines
+        _plan_of(NN, 0, GOLDEN_LINES, 0),
+        _plan_of(F, 1, GOLDEN_LINES, 0),  # over-allocation
+        _plan_of(F, 1, GOLDEN_LINES, -29),
+        _plan_of(P, 30, GOLDEN_LINES, 0),  # full labelled partial
+        _plan_of(F, 40, GOLDEN_LINES, 10),  # partial labelled full
+        _plan_of(N, 30, GOLDEN_LINES, 0),
+        _plan_of(N, 0, (), 0),  # no feasible needs positive risk
+        _plan_of(F, 0, (), 0),
+        _plan_of(IH, 30, (), None),  # unknown risk must stay unknown
+        _plan_of(IH, None, (), 0),
+        _plan_of(IH, None, GOLDEN_LINES, None),
+        _plan_of(F, None, GOLDEN_LINES, 0),
+        _plan_of(F, 30, GOLDEN_LINES, None),
+        _plan_of(F, 30, (_line("store-03", 10, 150), _line("store-02", 20, 100)), 0),
+        _plan_of(
+            F,
+            30,
+            (
+                replace(_line("store-02", 20, 100), lead_days=7),
+                _line("store-03", 10, 150),
+            ),
+            0,
+        ),
+    ],
+)
+def test_contradictory_simulations_are_never_released(plan: TransferProposal) -> None:
+    error = _error(_call(SIMULATE), backend=FakeBackend(simulate_transfer=plan))
+    assert error.code is ToolErrorCode.INVALID_RESULT
+
+
+# F-M302-03: malformed handler results through the real dispatcher.
+
+
+def _registry_with(wire: str, result: Callable[[], Any]) -> ToolRegistry:
+    base = _registry().resolve(wire)
+    assert base is not None
+
+    async def handler(backend: Any, args: Any, scope: frozenset[str]) -> Any:
+        return result()
+
+    return ToolRegistry((replace(base, handler=handler),))
+
+
+def _good_position() -> dict[str, Any]:
+    return {
+        "location_id": "store-01",
+        "sku_id": "sku-01",
+        "on_hand": 40,
+        "reserved": 5,
+        "available": 35,
+        "version": 3,
+        "observed_at": "2026-03-15T06:00:00Z",
+    }
+
+
+def _cyclic() -> dict[str, Any]:
+    value = _good_position()
+    value["self"] = value
+    return value
+
+
+def _deep() -> dict[str, Any]:
+    value: dict[str, Any] = _good_position()
+    node = value
+    for _ in range(100_000):
+        node["n"] = {}
+        node = node["n"]
+    return value
+
+
+def _velocity_out(**overrides: Any) -> dict[str, Any]:
+    value: dict[str, Any] = {
+        "location_id": "store-01",
+        "sku_id": "sku-01",
+        "as_of_business_date": "2026-03-15",
+        "window_start": "2026-03-01",
+        "window_end": "2026-03-14",
+        "window_days": 14,
+        "status": "complete",
+        "observed_days": 14,
+        "missing_dates": [],
+        "total_units": 140,
+        "velocity_numerator": 10,
+        "velocity_denominator": 1,
+    }
+    value.update(overrides)
+    return value
+
+
+def _gap(day: str) -> dict[str, Any]:
+    return _velocity_out(
+        status="insufficient_history",
+        observed_days=13,
+        missing_dates=[day],
+        total_units=None,
+        velocity_numerator=None,
+        velocity_denominator=None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("wire", "result"),
+    [
+        (POSITIONS, _cyclic),
+        (POSITIONS, _deep),
+        (POSITIONS, lambda: {**_good_position(), "on_hand": math.nan}),
+        (POSITIONS, lambda: {**_good_position(), "on_hand": math.inf}),
+        (POSITIONS, lambda: {**_good_position(), "sku_id": "sku-\ud800"}),
+        (POSITIONS, lambda: {**_good_position(), "sku_id": PositionOutput}),
+        (POSITIONS, lambda: {**_good_position(), "extra": object()}),
+        (
+            POSITIONS,
+            lambda: {**_good_position(), "observed_at": "2026-02-30T06:00:00Z"},
+        ),
+        (
+            POSITIONS,
+            lambda: {**_good_position(), "observed_at": "2026-03-15T25:00:00Z"},
+        ),
+        (
+            POSITIONS,
+            lambda: {**_good_position(), "observed_at": "2026-03-15T06:00:60Z"},
+        ),
+        (POSITIONS, lambda: {**_good_position(), "location_id": "s" * 70_000}),
+        (POSITIONS, lambda: PositionOutput(**_good_position())),
+        (POSITIONS, lambda: [_good_position()]),
+        (
+            VELOCITY,
+            lambda: _velocity_out(velocity_numerator=20, velocity_denominator=2),
+        ),
+        (
+            VELOCITY,
+            lambda: _velocity_out(
+                total_units=0, velocity_numerator=0, velocity_denominator=14
+            ),
+        ),
+        (
+            VELOCITY,
+            lambda: _velocity_out(
+                total_units=14 * (2**63),
+                velocity_numerator=2**63,
+                velocity_denominator=1,
+            ),
+        ),
+        (VELOCITY, lambda: _gap("20260308")),
+        (VELOCITY, lambda: _gap("2026-W10-7")),
+        (VELOCITY, lambda: _gap("2026-02-30")),
+        (VELOCITY, lambda: _velocity_out(missing_dates=tuple())),
+    ],
+)
+def test_malformed_handler_results_are_invalid_results(
+    wire: str, result: Callable[[], Any]
+) -> None:
+    error = _error(
+        _call(wire), backend=FakeBackend(), registry=_registry_with(wire, result)
+    )
+    assert error.code is ToolErrorCode.INVALID_RESULT
+    assert error.__context__ is None and error.__cause__ is None
+    assert error.evidence is not None and error.evidence.result_digest is None
+
+
+def test_well_formed_injected_results_are_released() -> None:
+    for wire, result in (
+        (POSITIONS, _good_position),
+        (VELOCITY, _velocity_out),
+        (
+            VELOCITY,
+            lambda: _velocity_out(
+                total_units=0, velocity_numerator=0, velocity_denominator=1
+            ),
+        ),
+        (VELOCITY, lambda: _gap("2026-03-08")),
+    ):
+        _dispatch(
+            _call(wire), backend=FakeBackend(), registry=_registry_with(wire, result)
+        )
+
+
+def test_result_check_failure_is_normalized(monkeypatch: pytest.MonkeyPatch) -> None:
+    base = _registry().resolve(POSITIONS)
+    assert base is not None
+
+    def broken(args: Any, scope: Any, out: Any) -> Any:
+        raise RuntimeError("check broke " + CANARY)
+
+    registry = ToolRegistry((replace(base, check_result=broken),))
+    error = _error(_call(), registry=registry)
+    assert error.code is ToolErrorCode.INVALID_RESULT
+    assert error.__context__ is None and CANARY not in repr(error)

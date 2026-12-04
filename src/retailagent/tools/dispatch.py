@@ -63,6 +63,7 @@ from retailagent.security.authorization import (
     is_authorized,
 )
 from retailagent.security.identity import Identity
+from retailagent.tools.naming import MAX_WIRE_LENGTH, ToolNameError, logical_name
 from retailagent.tools.registry import ToolDefinition, ToolRegistry
 
 MAX_SCOPE_LOCATIONS = 32
@@ -70,6 +71,8 @@ MAX_INPUT_BYTES = 16_384
 MAX_OUTPUT_BYTES = 65_536
 MAX_DISPATCH_SECONDS = 10.0
 MAX_STEP_ID_LENGTH = 64
+MAX_RESULT_DEPTH = 8
+MAX_RESULT_NODES = 4_096
 DIGEST_ENCODING = "retailagent-canonical-json-v1"
 # Dates whose 14-day history window and 7-day horizon stay representable.
 MIN_AS_OF = date.min + timedelta(days=14)
@@ -155,7 +158,52 @@ class ToolResult:
 
 
 def _canonical(value: object) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+
+
+def _wire(name: object) -> bool:
+    """Exact, bounded, canonical wire name (checked before any set lookup)."""
+    if type(name) is not str or len(name) > MAX_WIRE_LENGTH:
+        return False
+    try:
+        logical_name(name)
+    except ToolNameError:
+        return False
+    return True
+
+
+def _plain_result(value: object) -> bool:
+    """Bounded plain JSON data: exact ``dict`` (str keys), ``list``, ``str``
+    (valid UTF-8), ``int``, ``bool`` or ``None``; no floats, tuples, models
+    or other objects. Depth and node count are bounded, so cycles and deep
+    nesting are rejected without recursion."""
+    stack: list[tuple[object, int]] = [(value, 1)]
+    nodes = 0
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_RESULT_NODES or depth > MAX_RESULT_DEPTH:
+            return False
+        kind = type(node)
+        if kind is str:
+            if len(node) > MAX_OUTPUT_BYTES or not is_utf8(node):  # type: ignore[arg-type]
+                return False
+        elif kind is dict:
+            for key, child in node.items():  # type: ignore[attr-defined]
+                if type(key) is not str or len(key) > 64 or not is_utf8(key):
+                    return False
+                stack.append((child, depth + 1))
+        elif kind is list:
+            stack.extend((child, depth + 1) for child in node)  # type: ignore[attr-defined]
+        elif kind not in (int, bool, type(None)):
+            return False
+    return True
 
 
 def _identifier(value: object, limit: int) -> bool:
@@ -195,7 +243,11 @@ def _snapshot(definition: ToolDefinition, arguments: object) -> BaseModel | None
     values = dict(vars(arguments))
     if set(values) != set(schema.model_fields) or arguments.__pydantic_extra__:
         return None
-    if not all(type(v) is str and is_utf8(v) for v in values.values()):
+    # Length before encoding or serializing anything (tampered values).
+    if not all(
+        type(v) is str and len(v) <= MAX_INPUT_BYTES and is_utf8(v)
+        for v in values.values()
+    ):
         return None
     if len(_canonical(values).encode("utf-8")) > MAX_INPUT_BYTES:
         return None
@@ -279,7 +331,7 @@ async def dispatch_tool_call(
 
     if type(call) is not ToolCall or not _identifier(call.call_id, 64):
         raise fail(ToolErrorCode.INVALID_ARGUMENTS)
-    if call.name not in offered:
+    if not _wire(call.name) or call.name not in offered:
         raise fail(ToolErrorCode.UNKNOWN_TOOL)
     definition = registry.resolve(call.name)
     if definition is None:
@@ -318,17 +370,16 @@ async def dispatch_tool_call(
     output: BaseModel | None = None
     sources: tuple[str, ...] | None = None
     digest = ""
-    if isinstance(raw, dict):
-        try:
-            if len(_canonical(raw).encode("utf-8")) <= MAX_OUTPUT_BYTES:
-                output = definition.output_schema.model_validate(raw, strict=True)
-                encoded = _canonical(output.model_dump(mode="json"))
-                digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-        except (ValidationError, TypeError, ValueError):
-            output = None
-    if output is not None:
-        sources = definition.check_result(arguments, scope, output)
-    if output is None or sources is None:
+    try:
+        if type(raw) is dict and _plain_result(raw):
+            output = definition.output_schema.model_validate(raw, strict=True)
+            encoded = _canonical(output.model_dump(mode="json")).encode("utf-8")
+            if len(encoded) <= MAX_OUTPUT_BYTES:  # final validated size
+                sources = definition.check_result(arguments, scope, output)
+                digest = hashlib.sha256(encoded).hexdigest()
+    except Exception:  # noqa: BLE001 - validation/check failure, normalized below
+        sources = None
+    if output is None or sources is None:  # raised outside the handler
         raise fail(ToolErrorCode.INVALID_RESULT)
 
     if _authorized(identity, _grant(policy, identity), definition, arguments) != scope:

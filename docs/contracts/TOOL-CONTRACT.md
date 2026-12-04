@@ -62,3 +62,26 @@ Return typed result with status, result reference, error code, retryability, obs
   - It never holds arguments, the model's call ID, SQL or exception text.
   - It is returned, not persisted. There is no evidence store and no L0-L5 completion claim.
 - Tool results are untrusted data for any later model step.
+
+### Review 6197113063 corrections
+- Tool names: the wire name is checked to be an exact, canonical string of at most 64 characters before any set or registry lookup. A non-string, unhashable, oversized or non-canonical name is `unknown_tool`, and no backend is called. Argument lengths are checked before anything is encoded or serialized.
+- Results: before validation, handler output must be bounded plain JSON data:
+  - an exact `dict` with str keys, `list`, valid-UTF-8 `str`, `int`, `bool` or `None`;
+  - no floats, tuples, model instances or other objects;
+  - depth at most 8 and at most 4096 nodes, so cyclic and deep data is rejected.
+
+  Validation, serialization (`allow_nan=False`) and result-check failures are all `invalid_result`. The final validated canonical output is at most 64 KiB.
+- Semantic checks:
+  - Dates must be exact `YYYY-MM-DD` calendar dates; compact and week forms are rejected.
+  - Instants must be real UTC times in the exact `...Z` form.
+  - Velocity must be exactly the reduced fraction total/14 (zero is 0/1), and the total is at most 14 BIGINT rows.
+  - A simulation must satisfy the M2 outcome rules:
+    - `insufficient_history`: no risk values and no allocation;
+    - `no_need`: zero risk and no lines;
+    - otherwise remaining = initial - total, with 0 <= total <= initial;
+    - `full_allocation` when remaining is 0 and total > 0, `partial_allocation` when 0 < total < initial, and `no_feasible_allocation` when total is 0.
+
+    Lines must also satisfy `lead_days <= MAX_LEAD_DAYS` and come in canonical `(unit_cost_minor, donor_location_id)` order. These rules are checked, not recomputed.
+- Unknown SKU (proposed semantics, owner approval needed): there is no SKU catalogue table. `sales.get_velocity` treats a SKU as known at a location when that location has at least one sales row for it on any date. The check is an exact, scoped existence query in the same READ ONLY transaction, with no inventory read. An unknown SKU is `not_found`; a known SKU with no rows in the window is `insufficient_history`.
+- Source versions in evidence contain scoped business IDs. `log_fields()` is redacted, not anonymous, so access to such logs must be restricted to the same scope.
+- PostgreSQL timeout evidence covers three things: the client task ends at the deadline, no task leaks, and the pool serves the next call. It does not show that the server stopped the cancelled statement immediately.

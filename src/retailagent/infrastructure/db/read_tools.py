@@ -69,9 +69,13 @@ class PostgresReadBackend:
     async def sales_window(
         self, location_id: str, sku_id: str, as_of: date
     ) -> tuple[DailySales, ...]:
-        """Completed sales rows in the 14-date window. Reads no inventory; an
-        unknown location is ``ToolDataNotFound``, a SKU without rows is an
-        empty (insufficient) history."""
+        """Completed sales rows in the 14-date window. Reads no inventory.
+
+        The schema has no SKU catalogue, so a SKU is known at a location when
+        that location has at least one sales row for it, on any date (an exact,
+        scoped existence check in the same transaction). An unknown location
+        or SKU is ``ToolDataNotFound``; a known SKU without rows in the window
+        is an insufficient history."""
         async with read_only_transaction(self._engine) as conn:
             await self._hook("sales.get_velocity", conn)
             known = (
@@ -81,6 +85,17 @@ class PostgresReadBackend:
                 )
             ).one_or_none()
             if known is None:
+                raise ToolDataNotFound
+            sku_known = (
+                await conn.execute(
+                    text(
+                        "SELECT 1 FROM erp_daily_sales"
+                        " WHERE location_id = :l AND sku_id = :s LIMIT 1"
+                    ),
+                    {"l": location_id, "s": sku_id},
+                )
+            ).one_or_none()
+            if sku_known is None:
                 raise ToolDataNotFound
             rows = await conn.execute(
                 text(

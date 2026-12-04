@@ -30,7 +30,11 @@ from typing import Any
 
 from retailagent.domain.inventory import DomainValueError, InventoryPosition
 from retailagent.domain.stockout_risk import WINDOW_DAYS, summarize_sales_window
-from retailagent.domain.transfer_planner import TransferProposal
+from retailagent.domain.transfer_planner import (
+    MAX_LEAD_DAYS,
+    PlanningOutcome,
+    TransferProposal,
+)
 from retailagent.security.authorization import Permission
 from retailagent.tools.registry import RiskClass, ToolDefinition, ToolRegistry
 from retailagent.tools.schemas import (
@@ -43,6 +47,7 @@ from retailagent.tools.schemas import (
 )
 
 INVALID: dict[str, object] = {}  # fails output validation: INVALID_RESULT
+BIGINT_MAX = 2**63 - 1  # PostgreSQL BIGINT; one sales row is at most this
 
 
 def _instant(value: datetime) -> str:
@@ -51,6 +56,26 @@ def _instant(value: datetime) -> str:
 
 def _day(value: date) -> str:
     return value.isoformat()
+
+
+def _canonical_day(text: str) -> date | None:
+    """Only the exact ``YYYY-MM-DD`` form of a real calendar date."""
+    try:
+        parsed = date.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if _day(parsed) == text else None
+
+
+def _canonical_instant(text: str) -> bool:
+    """Only a real UTC instant in the exact form ``_instant`` produces."""
+    if not text.endswith("Z"):
+        return False
+    try:
+        parsed = datetime.fromisoformat(text[:-1] + "+00:00")
+    except ValueError:
+        return False
+    return _instant(parsed) == text
 
 
 # --- inventory.get_positions ---------------------------------------------------
@@ -79,6 +104,7 @@ def _check_positions(
     if (
         (out.location_id, out.sku_id) != (args.location_id, args.sku_id)
         or out.location_id not in scope
+        or not _canonical_instant(out.observed_at)
         or out.reserved > out.on_hand
         or out.available != out.on_hand - out.reserved
     ):
@@ -126,10 +152,10 @@ def _check_velocity(
     end = as_of - timedelta(days=1)
     complete = out.status == "complete"
     known = (out.total_units, out.velocity_numerator, out.velocity_denominator)
-    try:
-        missing = [date.fromisoformat(d) for d in out.missing_dates]
-    except ValueError:
+    parsed = [_canonical_day(d) for d in out.missing_dates]
+    if any(d is None for d in parsed):
         return None
+    missing = [d for d in parsed if d is not None]
     if (
         any(v is not None and v < 0 for v in known)
         or (
@@ -148,10 +174,14 @@ def _check_velocity(
         or (not complete and any(v is not None for v in known))
     ):
         return None
-    if complete and Fraction(out.velocity_numerator, out.velocity_denominator) != (
-        Fraction(out.total_units, WINDOW_DAYS)
-    ):
-        return None
+    if complete:
+        # Exactly the reduced fraction total/14 (0 is 0/1), within 14 BIGINT rows.
+        expected = Fraction(out.total_units, WINDOW_DAYS)
+        if out.total_units > WINDOW_DAYS * BIGINT_MAX or (
+            out.velocity_numerator,
+            out.velocity_denominator,
+        ) != (expected.numerator, expected.denominator):
+            return None
     return (
         f"erp_daily_sales:{out.location_id}/{out.sku_id}:{_day(start)}..{_day(end)}",
     )
@@ -201,6 +231,37 @@ async def _simulate(
     }
 
 
+def _instants(out: Any) -> list[str]:
+    return [
+        out.receiver_snapshot_observed_at,
+        *(line.donor_snapshot_observed_at for line in out.lines),
+    ]
+
+
+def _consistent_outcome(out: Any) -> bool:
+    """The M2 planner's outcome rules (``plan_transfer``), checked, not
+    recomputed: unknown risk has no allocation; no need is zero risk with no
+    lines; otherwise remaining = initial - total with 0 <= total <= initial."""
+    outcome = PlanningOutcome(out.outcome)
+    initial: int | None = out.initial_risk_units
+    remaining: int | None = out.remaining_risk_units
+    total: int = out.total_units
+    lines: bool = bool(out.lines)
+    if outcome is PlanningOutcome.INSUFFICIENT_HISTORY:
+        return initial is None and remaining is None and not lines and total == 0
+    if outcome is PlanningOutcome.NO_NEED:
+        return initial == 0 and remaining == 0 and not lines and total == 0
+    if initial is None or remaining is None or initial <= 0:
+        return False
+    if not 0 <= total <= initial or remaining != initial - total:
+        return False
+    if outcome is PlanningOutcome.FULL_ALLOCATION:
+        return remaining == 0 and total > 0
+    if outcome is PlanningOutcome.PARTIAL_ALLOCATION:
+        return 0 < total < initial
+    return total == 0  # NO_FEASIBLE_ALLOCATION: remaining == initial > 0
+
+
 def _check_simulation(
     args: SimulateTransferInput, scope: frozenset[str], out: Any
 ) -> tuple[str, ...] | None:
@@ -208,6 +269,12 @@ def _check_simulation(
     risks = (out.initial_risk_units, out.remaining_risk_units)
     if (
         any(r is not None and r < 0 for r in risks)
+        or not _consistent_outcome(out)
+        or not all(_canonical_instant(t) for t in _instants(out))
+        or [
+            (line.unit_cost_minor, line.donor_location_id) for line in out.lines
+        ]  # canonical M2 order
+        != sorted((line.unit_cost_minor, line.donor_location_id) for line in out.lines)
         or (out.receiver_location_id, out.sku_id, out.as_of_business_date)
         != (args.receiver_location_id, args.sku_id, args.as_of_business_date)
         or out.receiver_location_id not in scope
@@ -220,6 +287,7 @@ def _check_simulation(
             line.line_cost_minor != line.quantity * line.unit_cost_minor
             or line.quantity > line.route_capacity_units
             or line.quantity > line.donor_transferable_units
+            or line.lead_days > MAX_LEAD_DAYS
             for line in out.lines
         )
     ):

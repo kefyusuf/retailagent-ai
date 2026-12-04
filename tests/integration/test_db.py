@@ -2706,6 +2706,51 @@ def test_tool_timeout_releases_the_connection_and_the_pool_recovers(
     assert isinstance(timed_out, ToolError) and timed_out.code is ToolErrorCode.TIMEOUT
     assert timed_out.evidence is not None and timed_out.evidence.dispatched is True
     assert isinstance(recovered, ToolResult)
+    # What this proves: the client task finished at the deadline, nothing
+    # leaked, and the pool served the next call. It does not prove that the
+    # server stopped the cancelled pg_sleep at once: PostgreSQL may run it
+    # until it notices the closed connection, so `sleeping` is reported only.
     assert tasks == 1
     assert elapsed < 5  # the 5 s sleep was not awaited to completion
+    assert _full_dump(migrated) == before
+
+
+@pytest.mark.integration
+def test_sales_tool_distinguishes_unknown_sku_from_missing_history(
+    migrated: OwnedTarget,
+) -> None:
+    # Review 6197113063 F-M302-04. A SKU is known at a location when that
+    # location has at least one sales row for it (the schema has no SKU table);
+    # the sales tool never reads inventory.
+    _reset_owned_erp(migrated)
+    _load_synthetic(migrated, generate())
+    before = _full_dump(migrated)
+    unknown, no_window_rows = _run(
+        _dispatch_tools(
+            migrated,
+            [
+                _tool_call(
+                    "sales__get_velocity",
+                    location_id="store-01",
+                    sku_id="sku-99",
+                    as_of_business_date="2026-03-15",
+                ),
+                _tool_call(
+                    "sales__get_velocity",
+                    location_id="store-01",
+                    sku_id="sku-01",
+                    as_of_business_date="2027-01-15",
+                ),
+            ],
+        )
+    )
+    assert isinstance(unknown, ToolError) and unknown.code is ToolErrorCode.NOT_FOUND
+    assert isinstance(no_window_rows, ToolResult)
+    out = no_window_rows.output
+    assert (out.status, out.observed_days, out.total_units) == (
+        "insufficient_history",
+        0,
+        None,
+    )
+    assert len(out.missing_dates) == 14
     assert _full_dump(migrated) == before
