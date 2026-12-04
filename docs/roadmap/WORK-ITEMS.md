@@ -1,5 +1,5 @@
 # Work item backlog
-Status: Proposed. M1-01..M1-05 merged and M1 closed (main CI run 47326386021); M2-01 and M2-02 merged; M2-03 in review; M2-04 and later not started.
+Status: Proposed. M1-01..M1-05 merged and M1 closed (main CI run 47326386021); M2-01 and M2-02 merged; M2-03 merged with technical acceptance on HOLD; remediation #22 in review; M2-04 and later not started.
 
 | ID | Work item | Dependency | Evidence / acceptance |
 |---|---|---|---|
