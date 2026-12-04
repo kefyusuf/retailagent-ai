@@ -25,7 +25,10 @@ Pipeline for one untrusted ``ToolCall`` (no loop, batch, retry or fallback):
    ``asyncio.timeout_at``. Expiry is ``TIMEOUT``; a missing authorized record
    is ``NOT_FOUND``; anything else is ``DEPENDENCY_FAILURE``. Cancellation
    propagates unchanged.
-6. The plain handler output is size-checked, validated in strict mode against
+6. The plain handler output passes a bounded preflight (node count, depth,
+   collection width before enqueueing, aggregate UTF-8 budget, 128-bit
+   integers), then its raw canonical JSON must fit 64 KiB; only then is it
+   validated in strict mode against
    the registered output schema and checked for scope and domain invariants:
    ``INVALID_RESULT``.
 7. The grant is fetched again; if the call is no longer authorized with the
@@ -73,6 +76,8 @@ MAX_DISPATCH_SECONDS = 10.0
 MAX_STEP_ID_LENGTH = 64
 MAX_RESULT_DEPTH = 8
 MAX_RESULT_NODES = 4_096
+# Generous: the largest catalogue value is a 14-row BIGINT total (67 bits).
+MAX_RESULT_INT_BITS = 128
 DIGEST_ENCODING = "retailagent-canonical-json-v1"
 # Dates whose 14-day history window and 7-day horizon stay representable.
 MIN_AS_OF = date.min + timedelta(days=14)
@@ -180,11 +185,24 @@ def _wire(name: object) -> bool:
 
 def _plain_result(value: object) -> bool:
     """Bounded plain JSON data: exact ``dict`` (str keys), ``list``, ``str``
-    (valid UTF-8), ``int``, ``bool`` or ``None``; no floats, tuples, models
-    or other objects. Depth and node count are bounded, so cycles and deep
-    nesting are rejected without recursion."""
+    (valid UTF-8), ``int`` (at most 128 bits), ``bool`` or ``None``; no
+    floats, tuples, models or other objects. Iterative, so cycles and deep
+    nesting are rejected without recursion. A collection is rejected before
+    its children are enqueued if they exceed the remaining node allowance,
+    and every key and value is charged against one aggregate UTF-8 budget of
+    ``MAX_OUTPUT_BYTES`` (a lower bound of the canonical size) before it is
+    encoded. The exact raw canonical size is checked afterwards."""
     stack: list[tuple[object, int]] = [(value, 1)]
     nodes = 0
+    budget = MAX_OUTPUT_BYTES
+
+    def charge(text: str, overhead: int) -> bool:
+        nonlocal budget
+        if len(text) + overhead > budget or not is_utf8(text):  # chars <= bytes
+            return False
+        budget -= len(text.encode("utf-8")) + overhead
+        return budget >= 0
+
     while stack:
         node, depth = stack.pop()
         nodes += 1
@@ -192,16 +210,29 @@ def _plain_result(value: object) -> bool:
             return False
         kind = type(node)
         if kind is str:
-            if len(node) > MAX_OUTPUT_BYTES or not is_utf8(node):  # type: ignore[arg-type]
+            if not charge(node, 2):  # type: ignore[arg-type]
                 return False
-        elif kind is dict:
-            for key, child in node.items():  # type: ignore[attr-defined]
-                if type(key) is not str or len(key) > 64 or not is_utf8(key):
-                    return False
-                stack.append((child, depth + 1))
-        elif kind is list:
-            stack.extend((child, depth + 1) for child in node)  # type: ignore[attr-defined]
-        elif kind not in (int, bool, type(None)):
+        elif kind is dict or kind is list:
+            width = len(node)  # type: ignore[arg-type]
+            budget -= 2 + width  # brackets and separators
+            if width > MAX_RESULT_NODES - nodes - len(stack) or budget < 0:
+                return False  # before any child is enqueued
+            if kind is dict:
+                for key, child in node.items():  # type: ignore[attr-defined]
+                    if type(key) is not str or len(key) > 64 or not charge(key, 2):
+                        return False
+                    stack.append((child, depth + 1))
+            else:
+                stack.extend((child, depth + 1) for child in node)  # type: ignore[attr-defined]
+        elif kind is int:
+            if node.bit_length() > MAX_RESULT_INT_BITS:  # type: ignore[attr-defined]
+                return False
+            budget -= len(str(node))
+        elif kind is bool or node is None:
+            budget -= 5
+        else:
+            return False
+        if budget < 0:
             return False
     return True
 
@@ -371,7 +402,11 @@ async def dispatch_tool_call(
     sources: tuple[str, ...] | None = None
     digest = ""
     try:
-        if type(raw) is dict and _plain_result(raw):
+        if (
+            type(raw) is dict
+            and _plain_result(raw)  # bounded preflight
+            and len(_canonical(raw).encode("utf-8")) <= MAX_OUTPUT_BYTES  # raw size
+        ):
             output = definition.output_schema.model_validate(raw, strict=True)
             encoded = _canonical(output.model_dump(mode="json")).encode("utf-8")
             if len(encoded) <= MAX_OUTPUT_BYTES:  # final validated size

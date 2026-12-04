@@ -82,6 +82,14 @@ Return typed result with status, result reference, error code, retryability, obs
     - `full_allocation` when remaining is 0 and total > 0, `partial_allocation` when 0 < total < initial, and `no_feasible_allocation` when total is 0.
 
     Lines must also satisfy `lead_days <= MAX_LEAD_DAYS` and come in canonical `(unit_cost_minor, donor_location_id)` order. These rules are checked, not recomputed.
-- Unknown SKU (proposed semantics, owner approval needed): there is no SKU catalogue table. `sales.get_velocity` treats a SKU as known at a location when that location has at least one sales row for it on any date. The check is an exact, scoped existence query in the same READ ONLY transaction, with no inventory read. An unknown SKU is `not_found`; a known SKU with no rows in the window is `insufficient_history`.
+- Unknown SKU (accepted for the MVP in review 6197392143): there is no SKU catalogue table. `sales.get_velocity` treats a SKU as known at a location when that location has at least one sales row for it on any date. The check is an exact, scoped existence query in the same READ ONLY transaction, with no inventory read. An unknown SKU is `not_found`; a known SKU with no rows in the window is `insufficient_history`. `not_found` means the SKU was not observed in that location's sales source; it does not mean the SKU is globally nonexistent or was absent from a catalogue as of the date.
 - Source versions in evidence contain scoped business IDs. `log_fields()` is redacted, not anonymous, so access to such logs must be restricted to the same scope.
 - PostgreSQL timeout evidence covers three things: the client task ends at the deadline, no task leaks, and the pool serves the next call. It does not show that the server stopped the cancelled statement immediately.
+
+### Review 6197392143 corrections (result resource bound)
+- The preflight walks the handler output iteratively and stops at the first violation:
+  - A `dict` or `list` is rejected before any child is enqueued when its width exceeds the remaining node allowance (4096 nodes in total).
+  - Every key and string value is charged against one aggregate budget of 64 KiB of UTF-8, with quotes, brackets and separators; its character length is checked against the remaining budget before it is encoded. The budget is a lower bound of the canonical size.
+  - Integers are at most 128 bits, so no huge integer is converted to text. The largest valid catalogue value, a velocity total of 14 BIGINT rows (67 bits), stays inside the bound.
+- After the preflight, the raw canonical JSON (stdlib `json`, `allow_nan=False`) must be at most 64 KiB before Pydantic validation runs. The final validated canonical output keeps its own 64 KiB limit.
+- Limit: this boundary only bounds the work the dispatcher does on the output. Memory the handler allocates and synchronous CPU work inside the handler happen before the boundary and cannot be preempted by it or by the deadline.

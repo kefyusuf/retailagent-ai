@@ -42,12 +42,14 @@ from retailagent.security.identity import (
     Identity,
     InvalidTokenError,
 )
+from retailagent.tools import dispatch as tool_dispatch
 from retailagent.tools.catalog import build_registry
 from retailagent.tools.dispatch import (
     ToolDataNotFound,
     ToolError,
     ToolErrorCode,
     ToolResult,
+    _plain_result,
     dispatch_tool_call,
 )
 from retailagent.tools.naming import ToolNameError, logical_name, wire_name
@@ -1213,6 +1215,14 @@ def test_well_formed_injected_results_are_released() -> None:
             ),
         ),
         (VELOCITY, lambda: _gap("2026-03-08")),
+        (
+            VELOCITY,  # largest catalogue integer passes the bounded preflight
+            lambda: _velocity_out(
+                total_units=14 * (2**63 - 1),
+                velocity_numerator=2**63 - 1,
+                velocity_denominator=1,
+            ),
+        ),
     ):
         _dispatch(
             _call(wire), backend=FakeBackend(), registry=_registry_with(wire, result)
@@ -1230,3 +1240,107 @@ def test_result_check_failure_is_normalized(monkeypatch: pytest.MonkeyPatch) -> 
     error = _error(_call(), registry=registry)
     assert error.code is ToolErrorCode.INVALID_RESULT
     assert error.__context__ is None and CANARY not in repr(error)
+
+
+# --- F-M302-03 residual: aggregate result resource bound -------------------
+
+
+def _instrument(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    """Count UTF-8 checks, canonical serializations and schema validations."""
+    counts = {"utf8": 0, "canonical": 0, "validate": 0}
+    real_utf8 = tool_dispatch.is_utf8
+    real_canonical = tool_dispatch._canonical
+    real_validate = PositionOutput.model_validate
+
+    def utf8(value: str) -> bool:
+        counts["utf8"] += 1
+        return real_utf8(value)
+
+    def canonical(value: object) -> str:
+        if isinstance(value, dict) and "on_hand" in value:  # result, not input
+            counts["canonical"] += 1
+        return real_canonical(value)
+
+    def validate(*args: Any, **kwargs: Any) -> Any:
+        counts["validate"] += 1
+        return real_validate(*args, **kwargs)
+
+    monkeypatch.setattr(tool_dispatch, "is_utf8", utf8)
+    monkeypatch.setattr(tool_dispatch, "_canonical", canonical)
+    monkeypatch.setattr(PositionOutput, "model_validate", validate)
+    return counts
+
+
+def _rejected(
+    monkeypatch: pytest.MonkeyPatch, result: Callable[[], Any]
+) -> dict[str, int]:
+    registry = _registry_with(POSITIONS, result)  # built before instrumenting
+    counts = _instrument(monkeypatch)
+    error = _error(_call(POSITIONS), backend=FakeBackend(), registry=registry)
+    assert error.code is ToolErrorCode.INVALID_RESULT
+    assert error.__context__ is None
+    return counts
+
+
+def test_wide_list_is_rejected_before_its_children_are_enqueued(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wide = ["x"] * 1_000_000  # one shared element: no large test allocation
+    counts = _rejected(monkeypatch, lambda: {**_good_position(), "extra": wide})
+    assert counts["utf8"] < 20  # top-level keys only; no element visited
+    assert counts["canonical"] == 0 and counts["validate"] == 0
+
+
+def test_wide_dict_is_rejected_before_its_keys_are_visited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wide = {f"k{i}": None for i in range(5_000)}
+    counts = _rejected(monkeypatch, lambda: {**_good_position(), "extra": wide})
+    assert counts["utf8"] < 20
+    assert counts["canonical"] == 0 and counts["validate"] == 0
+
+
+def test_aggregate_oversized_strings_are_rejected_before_serialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    big = "a" * 40_000  # each fits alone; together they exceed 64 KiB
+    counts = _rejected(monkeypatch, lambda: {**_good_position(), "extra": [big, big]})
+    assert counts["canonical"] == 0 and counts["validate"] == 0
+
+
+def test_aggregate_oversized_keys_are_rejected_before_serialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wide = {f"{i:064d}": None for i in range(1_500)}  # ~100 KB of keys
+    counts = _rejected(monkeypatch, lambda: {**_good_position(), "extra": wide})
+    assert counts["canonical"] == 0 and counts["validate"] == 0
+
+
+def test_raw_canonical_limit_applies_before_schema_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    quoted = '"' * 30_000  # 30 KB as UTF-8, 60 KB once JSON-escaped
+    counts = _rejected(
+        monkeypatch, lambda: {**_good_position(), "extra": [quoted, quoted]}
+    )
+    assert counts["canonical"] == 1  # the raw canonical size check
+    assert counts["validate"] == 0
+
+
+@pytest.mark.parametrize(
+    "value", [2**128, -(2**128), 10**4000], ids=["2^128", "-2^128", "10^4000"]
+)
+def test_oversized_integers_are_rejected_before_serialization(
+    monkeypatch: pytest.MonkeyPatch, value: int
+) -> None:
+    counts = _rejected(monkeypatch, lambda: {**_good_position(), "on_hand": value})
+    assert counts["canonical"] == 0 and counts["validate"] == 0
+
+
+def test_near_limit_plain_data_passes_the_preflight() -> None:
+    assert _plain_result({"a": "x" * 60_000})
+    assert _plain_result({"a": [2**63 - 1, -(2**63), 0, True, None]})
+    assert _plain_result({"total_units": 14 * (2**63 - 1)})  # catalogue maximum
+    assert _plain_result({"a": [None] * 4_000})
+    assert not _plain_result({"a": "x" * 65_536})
+    assert not _plain_result({"a": [None] * 4_096})
