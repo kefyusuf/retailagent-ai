@@ -67,6 +67,30 @@ def test_readiness_is_unavailable_with_invalid_database_configuration() -> None:
     _assert_unavailable(response.text, response.status_code)
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "sqlite:///s3cret.db",
+        "postgresql+asyncpg://user:s3cret@127.0.0.1/db",
+        "postgresql+psycopg://user:REPLACE_ME@127.0.0.1/db",
+        "postgresql+psycopg://user@127.0.0.1/db",
+        "postgresql+psycopg://user:s3cret@127.0.0.1:abc/db",
+        "postgresql+psycopg://user:s3cret@127.0.0.1:99999/db",
+    ],
+)
+def test_unsupported_database_configuration_stays_live_but_unready(
+    raw: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    app = create_app(database_url=raw)
+    with TestClient(app) as client:
+        assert app.state.engine is None
+        assert client.get("/health/live").status_code == 200
+        response = client.get("/health/ready")
+    _assert_unavailable(response.text, response.status_code)
+    assert "s3cret" not in caplog.text
+    assert "REPLACE_ME" not in caplog.text
+
+
 def test_readiness_fails_fast_and_safely_when_database_unreachable() -> None:
     # psycopg's async mode cannot use the Windows Proactor loop; use a selector
     # loop so this exercises a real refused connection on every platform.

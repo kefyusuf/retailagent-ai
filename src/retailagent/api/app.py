@@ -6,11 +6,15 @@ from contextlib import asynccontextmanager
 from importlib.metadata import version
 
 from fastapi import FastAPI
-from sqlalchemy.exc import ArgumentError, NoSuchModuleError
 
 from retailagent.api import health
 from retailagent.api.errors import register_error_handlers
-from retailagent.infrastructure.db import create_engine, database_url_from_env
+from retailagent.infrastructure.db import (
+    DatabaseConfigError,
+    create_engine,
+    database_url_from_env,
+    parse_database_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,10 +35,12 @@ def create_app(database_url: str | None = None) -> FastAPI:
             logger.warning("Database URL is not configured; readiness will fail.")
         else:
             try:
-                app.state.engine = create_engine(url)
-            except (ArgumentError, NoSuchModuleError):
-                # Never log the URL itself: it may contain credentials.
-                logger.error("Database URL is invalid; readiness will fail.")
+                app.state.engine = create_engine(parse_database_url(url))
+            except DatabaseConfigError as exc:
+                # The message never contains the URL or its credentials.
+                logger.error(
+                    "Invalid database configuration (%s); readiness will fail.", exc
+                )
         app.state.started = True
         try:
             yield
