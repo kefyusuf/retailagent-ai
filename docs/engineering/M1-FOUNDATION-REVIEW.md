@@ -1,6 +1,6 @@
 # M1 foundation review
 
-Status: **pending owner acceptance and main-branch CI verification.** M1 is not closed until the owner accepts this review and the `foundation-gate` workflow passes on the merged `main` commit. Nothing here claims full OWASP ASVS, SLSA or production readiness.
+Status: **M1 closed** — owner accepted M1 and the `foundation-gate` push run on merged `main` passed (see Main-branch closure below). Nothing here claims full OWASP ASVS, SLSA or production readiness.
 
 Sources checked 2026-12-04. Work item: issue #14, PR #15. Base: `main` at `d00ed6f1009dc4788177d203bf8712ad265fc2b3`.
 
@@ -95,7 +95,11 @@ Local choices (not standards): `ubuntu-24.04`, 15-minute job timeout, 8-minute i
 - CI: `uv audit` is experimental and covers only the locked Linux/Python 3.13 set. Evidence is not signed. `foundation-gate` is not yet a required status check; the owner decides this in the repository settings or a ruleset.
 - Fixture: TOCTOU window between the ownership check and `compose down`. A failed `up` that leaves only a network is retained for manual review.
 
-## Owner gate
+## Main-branch closure
+
+PR #15 was merged as `main` = `1f7427cb8b46b1b12867db7d0388d4e8466b33b2` (tree `ceeb96ecbee90ed430456e92976aa8d0f8f9fb47`, identical to the reviewed PR head `766de06`). Push run [47326386021](https://github.com/kefyusuf/retailagent-ai/actions/runs/47326386021) on that commit: conclusion success, every step success. Counts extracted from its log: unit 277 passed, 5 deselected; integration 5 passed (real PostgreSQL); audit no known vulnerabilities in 42 packages; `/health/live` 200, `/health/ready` 503 without a database. The owner accepted M1 when authorizing M2-01 (issue #16). `foundation-gate` is not verified here as an enforced required check; that remains an owner setting.
+
+## Owner gate (completed)
 
 1. Review and merge PR #15 (the PR is not merged by the agent).
 2. Confirm the `push` run of `foundation-gate` on the merged `main` SHA succeeds.

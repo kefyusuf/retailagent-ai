@@ -1,5 +1,5 @@
 # Roadmap
-Status: Proposed. M1 work items M1-01..M1-05 implemented, M1 exit pending owner acceptance and CI on the merged main commit; M2 and later not started.
+Status: Proposed. M1 closed (owner accepted; main CI run 47326386021 passed at 1f7427c). M2 in progress (M2-01); M3 and later not started.
 
 | ID | Deliverable | Depends | Estimate (h) | Exit gate |
 |---|---|---|---:|---|
