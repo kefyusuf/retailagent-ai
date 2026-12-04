@@ -386,3 +386,102 @@ def test_valid_token_still_verifies_after_rejections(
 def test_jwt_library_version_is_patched() -> None:
     major, minor = (int(part) for part in jwt.__version__.split(".")[:2])
     assert (major, minor) >= (2, 15)
+
+
+# --- F-M104-01: NumericDate robustness and coherent validity window ----------
+
+HUGE = 10**400
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"iat": -HUGE},
+        {"nbf": -HUGE},
+        {"exp": HUGE},
+        {"iat": HUGE},
+        {"nbf": None},
+    ],
+    ids=["huge-negative-iat", "huge-negative-nbf", "huge-exp", "huge-iat", "null-nbf"],
+)
+def test_out_of_range_numeric_dates_are_rejected(
+    verifier: AccessTokenVerifier,
+    issue_token: TokenFactory,
+    overrides: dict[str, object],
+) -> None:
+    _assert_rejected(verifier, issue_token(**overrides))
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+@pytest.mark.parametrize("name", ["iat", "nbf", "exp"])
+def test_nonfinite_numeric_dates_are_rejected(
+    verifier: AccessTokenVerifier, issue_token: TokenFactory, name: str, value: float
+) -> None:
+    _assert_rejected(verifier, issue_token(**{name: value}))
+
+
+@pytest.mark.parametrize(
+    "window",
+    [
+        {"iat": 0, "exp": 0},
+        {"iat": 0, "exp": -10},
+        {"nbf": 5, "exp": 5},
+        {"nbf": 10, "exp": 5},
+    ],
+    ids=["exp-equals-iat", "exp-before-iat", "nbf-equals-exp", "nbf-after-exp"],
+)
+def test_contradictory_validity_windows_are_rejected_within_skew(
+    verifier: AccessTokenVerifier, issue_token: TokenFactory, window: dict[str, int]
+) -> None:
+    now = int(time.time())
+    _assert_rejected(verifier, issue_token(**{k: now + v for k, v in window.items()}))
+
+
+def test_coherent_window_with_nbf_and_float_dates_is_accepted(
+    verifier: AccessTokenVerifier, issue_token: TokenFactory
+) -> None:
+    now = time.time()
+    identity = verifier.verify(issue_token(iat=now, nbf=now, exp=now + 300))
+    assert identity.subject == "user-123"
+
+
+# --- F-M104-02: RFC 6749 section 3.3 scope syntax ----------------------------
+
+
+def test_multiple_space_delimited_scopes_are_accepted(
+    verifier: AccessTokenVerifier, issue_token: TokenFactory
+) -> None:
+    identity = verifier.verify(issue_token(scope="inventory:read other!#~"))
+    assert identity.scopes == frozenset({"inventory:read", "other!#~"})
+
+
+def test_explicit_empty_scope_yields_empty_scopes(
+    verifier: AccessTokenVerifier, issue_token: TokenFactory
+) -> None:
+    assert verifier.verify(issue_token(scope="")).scopes == frozenset()
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        "other\tinventory:read",
+        "other\ninventory:read",
+        "other\rinventory:read",
+        "other inventory:read",
+        "other　inventory:read",
+        "other inventory:read",
+        "other  inventory:read",
+        " inventory:read",
+        "inventory:read ",
+        " ",
+        'inventory:read "x"',
+        r"inventory:read a\b",
+        "inventory:read café",
+        "inventory:read\x00",
+    ],
+    ids=repr,
+)
+def test_malformed_scope_strings_are_rejected(
+    verifier: AccessTokenVerifier, issue_token: TokenFactory, scope: str
+) -> None:
+    _assert_rejected(verifier, issue_token(scope=scope))

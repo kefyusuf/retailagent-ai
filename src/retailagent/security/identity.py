@@ -12,6 +12,7 @@ minimum.
 
 import math
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,10 @@ MIN_RSA_KEY_BITS = 2048
 MAX_TOKEN_LENGTH = 8192
 CLOCK_SKEW_SECONDS = 30
 MAX_TOKEN_LIFETIME_SECONDS = 3600
+# RFC 6749 section 3.3: scope = scope-token *( SP scope-token ),
+# scope-token = 1*( %x21 / %x23-5B / %x5D-7E ). Applied via re.fullmatch.
+_SCOPE_TOKEN = r"[\x21\x23-\x5B\x5D-\x7E]+"
+SCOPE_SYNTAX = re.compile(rf"{_SCOPE_TOKEN}(?: {_SCOPE_TOKEN})*")
 
 
 class InvalidTokenError(Exception):
@@ -69,9 +74,12 @@ def _numeric_date(claims: dict[str, Any], name: str) -> float | None:
         return None
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise InvalidTokenError(f"claim {name} must be a NumericDate")
-    if not math.isfinite(value):
-        raise InvalidTokenError(f"claim {name} must be finite")
-    return float(value)
+    try:
+        if not math.isfinite(value):
+            raise InvalidTokenError(f"claim {name} must be finite")
+        return float(value)
+    except OverflowError:
+        raise InvalidTokenError(f"claim {name} is out of range") from None
 
 
 class AccessTokenVerifier:
@@ -127,7 +135,7 @@ class AccessTokenVerifier:
                     "enforce_minimum_key_length": True,
                 },
             )
-        except (jwt.PyJWTError, TypeError, ValueError) as exc:
+        except (jwt.PyJWTError, TypeError, ValueError, OverflowError) as exc:
             # PyJWT messages describe the failed check, not token contents.
             raise InvalidTokenError(f"token rejected: {type(exc).__name__}") from None
         return self._identity(claims)
@@ -137,20 +145,27 @@ class AccessTokenVerifier:
             raise InvalidTokenError("issuer mismatch")
         exp = _numeric_date(claims, "exp")
         iat = _numeric_date(claims, "iat")
-        _numeric_date(claims, "nbf")
+        nbf = _numeric_date(claims, "nbf")
         if exp is None or iat is None:
             raise InvalidTokenError("claims exp and iat are required")
+        # Skew tolerance applies to the clock, never to the token's own window.
+        if exp <= iat or (nbf is not None and nbf >= exp):
+            raise InvalidTokenError("token validity window is contradictory")
         if exp - iat > MAX_TOKEN_LIFETIME_SECONDS:
             raise InvalidTokenError("token lifetime exceeds the accepted maximum")
         _nonempty_str(claims, "jti")
         scope = claims.get("scope", "")
         if not isinstance(scope, str):
             raise InvalidTokenError("claim scope must be a string")
+        # Missing or explicitly empty scope delegates nothing. Anything else
+        # must match RFC 6749 section 3.3 exactly; it is never normalized.
+        if scope and not SCOPE_SYNTAX.fullmatch(scope):
+            raise InvalidTokenError("claim scope is malformed")
         return Identity(
             issuer=self._issuer,
             subject=_nonempty_str(claims, "sub"),
             client_id=_nonempty_str(claims, "client_id"),
-            scopes=frozenset(scope.split()),
+            scopes=frozenset(scope.split(" ")) if scope else frozenset(),
         )
 
 

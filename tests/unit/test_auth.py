@@ -1,4 +1,5 @@
 import logging
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -408,3 +409,75 @@ def test_openapi_documents_bearer_scheme_on_protected_routes(
     assert operation["security"] == [{"BearerAuth": []}]
     for status in ("401", "403"):
         assert set(operation["responses"][status]["content"]) == {PROBLEM_JSON}
+
+
+# --- review findings F-M104-01..03 over HTTP ---------------------------------
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"iat": -(10**400)}, {"exp": 10**400}, {"scope": "x\tinventory:read"}],
+    ids=["huge-iat", "huge-exp", "tab-scope"],
+)
+def test_malformed_claims_get_invalid_token_without_leakage(
+    verifier: AccessTokenVerifier,
+    issue_token: TokenFactory,
+    overrides: dict[str, object],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    token = issue_token(**overrides)
+    with caplog.at_level(logging.DEBUG):
+        response = _client(verifier).get(
+            "/test-only/stores/store-1/inventory", headers=_bearer(token)
+        )
+    _assert_problem(response, 401)
+    assert response.headers["www-authenticate"] == 'Bearer error="invalid_token"'
+    for text in (response.text, caplog.text):
+        assert token not in text
+        assert "user-123" not in text
+
+
+def test_contradictory_window_gets_invalid_token(
+    verifier: AccessTokenVerifier, issue_token: TokenFactory
+) -> None:
+    now = int(time.time())
+    response = _client(verifier).get(
+        "/test-only/me", headers=_bearer(issue_token(iat=now, exp=now - 5))
+    )
+    _assert_problem(response, 401)
+    assert response.headers["www-authenticate"] == 'Bearer error="invalid_token"'
+
+
+@pytest.mark.parametrize("spaces", [" ", "  ", "    "])
+def test_bearer_accepts_one_or_more_ascii_spaces(
+    verifier: AccessTokenVerifier, issue_token: TokenFactory, spaces: str
+) -> None:
+    response = _client(verifier).get(
+        "/test-only/me", headers={"Authorization": f"Bearer{spaces}{issue_token()}"}
+    )
+    assert response.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        " \tTOKEN",
+        "\t TOKEN",
+        " TOKEN ",
+        " TOKEN,TOKEN",
+        " TOKEN, Bearer TOKEN",
+        " TOKEN TOKEN",
+        ' "TOKEN"',
+        " =TOKEN",
+        " TOKEN=x",
+        " TOKEN;x",
+    ],
+    ids=repr,
+)
+def test_malformed_bearer_credentials_are_invalid_request(
+    verifier: AccessTokenVerifier, issue_token: TokenFactory, suffix: str
+) -> None:
+    value = "Bearer" + suffix.replace("TOKEN", issue_token())
+    response = _client(verifier).get("/test-only/me", headers={"Authorization": value})
+    _assert_problem(response, 400)
+    assert response.headers["www-authenticate"] == 'Bearer error="invalid_request"'

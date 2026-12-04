@@ -15,6 +15,7 @@ Only the ``Authorization`` header is read; tokens in query or body are ignored.
 """
 
 import logging
+import re
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -70,6 +71,9 @@ def _challenge(
     return HTTPException(status, headers={"WWW-Authenticate": value})
 
 
+_BEARER_CREDENTIALS = re.compile(r"[Bb][Ee][Aa][Rr][Ee][Rr] +([A-Za-z0-9\-._~+/]+=*)")
+
+
 def _bearer_token(request: Request) -> str:
     values = request.headers.getlist("authorization")
     if not values:
@@ -80,15 +84,11 @@ def _bearer_token(request: Request) -> str:
     scheme = value.split(maxsplit=1)[0] if value.strip() else ""
     if scheme.lower() != "bearer":
         raise _challenge(HTTPStatus.UNAUTHORIZED)
-    # RFC 6750 section 2.1: "Bearer" 1*SP b64token
-    token = value[len(scheme) + 1 :]
-    if (
-        value[len(scheme) : len(scheme) + 1] != " "
-        or not token
-        or any(c.isspace() for c in token)
-    ):
+    # RFC 6750 section 2.1: credentials = "Bearer" 1*SP b64token
+    match = _BEARER_CREDENTIALS.fullmatch(value)
+    if match is None:
         raise _challenge(HTTPStatus.BAD_REQUEST, "invalid_request")
-    return token
+    return match.group(1)
 
 
 def authenticated_identity(
