@@ -111,16 +111,17 @@ def provision(run: Runner, project: str, port: int, password: str) -> OwnedTarge
         listed = run(["docker", *kind.split(), "-q", *_label_filter(project)], None)
         if listed.strip():
             raise UnsafeTargetError(f"project already has resources ({kind})")
-    created = OwnedTarget(project=project, port=port, password=password)
+    # Holds the captured container ID once known; never rebound afterwards.
+    target = OwnedTarget(project=project, port=port, password=password)
     try:
         run(_compose(project, "up", "-d", "--wait", "db"), _compose_env(port, password))
-        ids = _db_container_ids(run, created)
+        ids = _db_container_ids(run, target)
         if len(ids) != 1:
             raise UnsafeTargetError("expected exactly one db container after creation")
-        target = replace(created, container_id=ids[0])
+        target = replace(target, container_id=ids[0])
         verify_running(run, target)
     except Exception as error:
-        _cleanup_failed_provision(run, created, error)
+        _cleanup_failed_provision(run, target, error)
         raise
     return target
 
@@ -135,16 +136,19 @@ def _cleanup_failed_provision(
     observed: list[str] = []
     try:
         observed = _db_container_ids(run, created)
-        owned = len(observed) == 1
+        # A captured ID is authoritative: a different container is never adopted.
+        expected = [created.container_id] if created.container_id else observed
+        owned = len(observed) == 1 and observed == expected
         if owned:
             verify_identity(run, replace(created, container_id=observed[0]))
     except Exception:
         owned = False
     if not owned:
+        captured = created.container_id[:12] or "none"
         seen = ", ".join(cid[:12] for cid in observed) or "none"
         error.add_note(
             f"ownership not established, no cleanup; resources retained for "
-            f"project {project} (db containers: {seen})"
+            f"project {project} (captured: {captured}; db containers: {seen})"
         )
     else:
         try:
@@ -442,6 +446,46 @@ def test_docker_failure_during_ownership_check_retains_resources() -> None:
         provision(run, PROJECT, PORT, "pw")
     assert info.value is error
     _assert_retained_without_cleanup(run, error)
+
+
+class SequenceRunner(RecordingRunner):
+    """RecordingRunner whose answers for one key change on each call.
+
+    The last answer repeats once the sequence is exhausted.
+    """
+
+    def __init__(
+        self, responses: Mapping[str, str], sequences: Mapping[str, list[str]]
+    ) -> None:
+        super().__init__(responses)
+        self.sequences = {key: list(values) for key, values in sequences.items()}
+
+    def __call__(self, cmd: list[str], env: Mapping[str, str] | None) -> str:
+        joined = " ".join(cmd)
+        for key, values in self.sequences.items():
+            if key in joined:
+                self.calls.append(cmd)
+                return values.pop(0) if len(values) > 1 else values[0]
+        return super().__call__(cmd, env)
+
+
+def test_captured_container_replaced_later_is_never_adopted_for_cleanup() -> None:
+    # First observation captures CID; every later one sees OTHER_CID, also
+    # correctly labelled. Cleanup must not rebind ownership to OTHER_CID.
+    listing = f"-p {PROJECT} ps -a -q --no-trunc db"
+    project_wide = (
+        f"ps -a -q --no-trunc --filter label=com.docker.compose.project={PROJECT}"
+    )
+    run = SequenceRunner(
+        _docker_state(),
+        {listing: [f"{CID}\n", f"{OTHER_CID}\n"], project_wide: [f"{OTHER_CID}\n"]},
+    )
+    with pytest.raises(UnsafeTargetError) as info:
+        provision(run, PROJECT, PORT, "pw")
+    _assert_retained_without_cleanup(run, info.value)
+    notes = "\n".join(getattr(info.value, "__notes__", []))
+    assert CID[:12] in notes
+    assert OTHER_CID[:12] in notes
 
 
 def test_retained_resources_are_reported_by_container_identity() -> None:

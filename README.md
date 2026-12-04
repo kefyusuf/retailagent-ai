@@ -3,7 +3,7 @@
 Production-oriented agentic AI for retail inventory operations. An independent portfolio project using synthetic data and simulated enterprise systems; no affiliation with LC Waikiki and no access to its systems.
 
 ## Status
-Foundation v0.1 with an API skeleton (M1-02) and a local PostgreSQL/Alembic foundation (M1-03): FastAPI liveness/readiness probes, RFC 9457 problem details, async database engine and an empty baseline migration. No business endpoints, domain tables, agents, cloud deployment, model benchmarks or production claims yet.
+M1 foundation implemented (M1-01..M1-05): installable package, FastAPI skeleton with liveness/readiness probes and RFC 9457 problem details, local PostgreSQL/Alembic foundation, verified JWT identity with deny-by-default scoped authorization, and a GitHub Actions foundation gate. M1 closure is **pending owner acceptance and a passing CI run on the merged main commit** (see [M1 foundation review](docs/engineering/M1-FOUNDATION-REVIEW.md)). No business endpoints, domain tables, agents, cloud deployment, model benchmarks or production claims yet.
 
 ## Flagship workflow
 Identify seven-day stockout risks for a region, propose feasible transfers with policy citations, obtain an authorized human approval, execute in a simulated ERP, and independently reconcile the resulting transfer. Deterministic code owns business arithmetic, authorization and side effects; LLMs interpret and coordinate.
@@ -34,6 +34,14 @@ uv run --locked ruff check .
 uv run --locked ruff format --check .
 uv run --locked mypy src
 uv build
+```
+
+Continuous integration: `.github/workflows/ci.yml` runs one job, `foundation-gate`, on a standard GitHub-hosted `ubuntu-24.04` runner for pull requests to `main`, pushes to `main` and manual dispatch. It uses a read-only token, no secrets and full-SHA pinned actions, and runs in order: `uv lock --check`, `uv sync --locked`, unit and security tests, Ruff lint and format, `mypy src`, `uv audit` (locked dependencies, Linux, Python 3.13), `uv build`, `docker compose config` (synthetic password, plus a check that an empty password is refused), `pytest -m integration` against real PostgreSQL, and an isolated wheel install from hash-locked runtime requirements with a loopback health smoke. Any failing step fails the job. A small evidence artifact (tested SHA, tool versions, test counts, audit result, JUnit XML) is kept for 7 days. To make it a required check, the owner adds `foundation-gate` as a required status check for `main` (repository settings or a ruleset); this is not configured by the repository itself.
+
+Dependency audit locally (experimental in uv 0.13.5):
+
+```text
+uv audit --locked --preview-features audit-command --python-platform x86_64-unknown-linux-gnu --python-version 3.13
 ```
 
 Local database (PostgreSQL 17 via Docker Compose, loopback port 55432 by default):

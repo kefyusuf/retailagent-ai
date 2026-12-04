@@ -1,5 +1,5 @@
 # Roadmap
-Status: Proposed. Foundation v0.1 drafted; all implementation milestones not started.
+Status: Proposed. M1 work items M1-01..M1-05 implemented, M1 exit pending owner acceptance and CI on the merged main commit; M2 and later not started.
 
 | ID | Deliverable | Depends | Estimate (h) | Exit gate |
 |---|---|---|---:|---|
