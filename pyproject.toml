@@ -5,8 +5,12 @@ description = "RetailAgent AI: governed multi-agent retail operations assistant.
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
 dependencies = [
+    "alembic>=1.20.1,<2",
     "fastapi>=0.165.1,<0.166",
+    "psycopg[binary]>=3.3.9,<3.4",
     "pydantic>=2.14.4,<3",
+    "sqlalchemy[asyncio]>=2.1.9,<2.2",
+    "starlette>=1.10.0,<2",
     "uvicorn>=0.55.0,<0.56",
 ]
 
@@ -26,7 +30,8 @@ build-backend = "uv_build"
 module-name = "retailagent"
 
 [tool.pytest.ini_options]
-addopts = ["--import-mode=importlib"]
+addopts = ["--import-mode=importlib", "-m", "not integration"]
+markers = ["integration: needs a real PostgreSQL (run with -m integration)"]
 testpaths = ["tests"]
 
 [tool.ruff.lint]

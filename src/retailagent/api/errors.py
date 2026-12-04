@@ -13,12 +13,16 @@ PROBLEM_JSON = "application/problem+json"
 
 
 class ProblemDetails(BaseModel):
-    """Problem details object (RFC 9457, section 3)."""
+    """Problem details object (RFC 9457, section 3).
+
+    ``detail`` is deliberately absent: exception text is never forwarded.
+    ``title`` is the standard reason phrase and is omitted for status codes
+    that have none.
+    """
 
     type: str = "about:blank"
-    title: str
+    title: str | None = None
     status: int
-    detail: str | None = None
 
 
 # OpenAPI entry for documented problem responses. A ``model`` key would also
@@ -31,16 +35,17 @@ PROBLEM_RESPONSE: dict[str, Any] = {
 
 
 def problem_response(
-    status: HTTPStatus,
-    *,
-    detail: str | None = None,
-    headers: Mapping[str, str] | None = None,
+    status: int, *, headers: Mapping[str, str] | None = None
 ) -> JSONResponse:
-    """Build a problem details response with a standard ``about:blank`` type."""
-    problem = ProblemDetails(title=status.phrase, status=status.value, detail=detail)
+    """Build an ``about:blank`` problem response for an error status (4xx/5xx)."""
+    try:
+        title: str | None = HTTPStatus(status).phrase
+    except ValueError:
+        title = None
+    problem = ProblemDetails(title=title, status=status)
     return JSONResponse(
         problem.model_dump(exclude_none=True),
-        status_code=status.value,
+        status_code=status,
         headers=headers,
         media_type=PROBLEM_JSON,
     )
@@ -49,12 +54,10 @@ def problem_response(
 async def _http_exception_handler(
     request: Request, exc: StarletteHTTPException
 ) -> JSONResponse:
-    status = HTTPStatus(exc.status_code)
-    # Framework-generated details only repeat the reason phrase; omit them.
-    detail: str | None = exc.detail
-    if detail == status.phrase:
-        detail = None
-    return problem_response(status, detail=detail, headers=exc.headers)
+    if not 400 <= exc.status_code <= 599:
+        # A non-error status in an exception is a server bug, not a response.
+        return problem_response(HTTPStatus.INTERNAL_SERVER_ERROR)
+    return problem_response(exc.status_code, headers=exc.headers)
 
 
 async def _unhandled_exception_handler(
