@@ -52,6 +52,7 @@ class OwnedTarget:
     project: str
     port: int
     password: str = field(repr=False)
+    container_id: str = ""
 
     @property
     def url(self) -> URL:
@@ -86,6 +87,16 @@ def _label_filter(project: str) -> list[str]:
     return ["--filter", f"label=com.docker.compose.project={project}"]
 
 
+def _inspect(run: Runner, container_id: str, template: str) -> str:
+    return run(["docker", "inspect", "--format", template, container_id], None).strip()
+
+
+def _db_container_ids(run: Runner, target: OwnedTarget) -> list[str]:
+    env = _compose_env(target.port, target.password)
+    listed = run(_compose(target.project, "ps", "-a", "-q", "--no-trunc", "db"), env)
+    return listed.split()
+
+
 def provision(run: Runner, project: str, port: int, password: str) -> OwnedTarget:
     """Create and verify a fresh disposable database. Raises before mutating."""
     if not project.startswith(PROJECT_PREFIX) or len(project) <= len(PROJECT_PREFIX):
@@ -94,53 +105,82 @@ def provision(run: Runner, project: str, port: int, password: str) -> OwnedTarge
         listed = run(["docker", *kind.split(), "-q", *_label_filter(project)], None)
         if listed.strip():
             raise UnsafeTargetError(f"project already has resources ({kind})")
-    target = OwnedTarget(project=project, port=port, password=password)
     run(_compose(project, "up", "-d", "--wait", "db"), _compose_env(port, password))
-    verify_owned(run, target)
+    created = OwnedTarget(project=project, port=port, password=password)
+    ids = _db_container_ids(run, created)
+    if len(ids) != 1:
+        raise UnsafeTargetError("expected exactly one db container after creation")
+    target = OwnedTarget(
+        project=project, port=port, password=password, container_id=ids[0]
+    )
+    verify_running(run, target)
     return target
 
 
-def verify_owned(run: Runner, target: OwnedTarget) -> None:
-    """Confirm the running service belongs to the target and is loopback-only."""
-    env = _compose_env(target.port, target.password)
-    container = run(_compose(target.project, "ps", "-q", "db"), env).strip()
-    if not container or "\n" in container:
-        raise UnsafeTargetError("expected exactly one db container")
-    label = run(
-        [
-            "docker",
-            "inspect",
-            "--format",
-            '{{index .Config.Labels "com.docker.compose.project"}}',
-            container,
-        ],
-        None,
-    ).strip()
-    if label != target.project:
-        raise UnsafeTargetError("container does not belong to the test project")
-    mapped = run(_compose(target.project, "port", "db", "5432"), env).strip()
+def verify_identity(run: Runner, target: OwnedTarget) -> None:
+    """The project's only db container is still the one captured at creation."""
+    if not target.container_id:
+        raise UnsafeTargetError("no captured container identity")
+    if _db_container_ids(run, target) != [target.container_id]:
+        raise UnsafeTargetError("db container is missing, replaced or duplicated")
+    labels = {
+        "com.docker.compose.project": target.project,
+        "com.docker.compose.service": "db",
+    }
+    for label, expected in labels.items():
+        template = f'{{{{index .Config.Labels "{label}"}}}}'
+        if _inspect(run, target.container_id, template) != expected:
+            raise UnsafeTargetError(f"container label {label} does not match")
+
+
+def verify_running(run: Runner, target: OwnedTarget) -> None:
+    """Identity check plus the expected loopback-only port mapping."""
+    verify_identity(run, target)
+    mapped = run(["docker", "port", target.container_id, "5432/tcp"], None).strip()
     if mapped != f"{LOOPBACK}:{target.port}":
         raise UnsafeTargetError("db port is not the expected loopback mapping")
 
 
+def _wait_healthy(run: Runner, target: OwnedTarget, timeout: float = 60) -> None:
+    deadline = time.monotonic() + timeout
+    while _inspect(run, target.container_id, "{{.State.Health.Status}}") != "healthy":
+        if time.monotonic() > deadline:
+            raise RuntimeError("restarted db container did not become healthy")
+        time.sleep(1)
+
+
 def stop_db(run: Runner, target: OwnedTarget) -> None:
-    verify_owned(run, target)
-    env = _compose_env(target.port, target.password)
-    run(_compose(target.project, "stop", "db"), env)
+    verify_running(run, target)
+    run(["docker", "stop", target.container_id], None)
 
 
 def start_db(run: Runner, target: OwnedTarget) -> None:
-    env = _compose_env(target.port, target.password)
-    run(_compose(target.project, "up", "-d", "--wait", "db"), env)
-    verify_owned(run, target)
+    """Restart the captured container itself; never recreate it."""
+    verify_identity(run, target)
+    run(["docker", "start", target.container_id], None)
+    _wait_healthy(run, target)
+    verify_running(run, target)
 
 
 def teardown(run: Runner, target: OwnedTarget) -> None:
-    env = _compose_env(target.port, target.password)
-    run(_compose(target.project, "down", "--remove-orphans"), env)
+    """Remove the project's containers and network; keep the volume.
+
+    If ownership can no longer be proven, nothing is removed and the error
+    names the retained project.
+    """
+    try:
+        verify_identity(run, target)
+    except UnsafeTargetError as exc:
+        raise UnsafeTargetError(
+            f"teardown skipped, resources retained for project {target.project}: {exc}"
+        ) from exc
+    run(_compose(target.project, "down"), _compose_env(target.port, target.password))
 
 
-def migrate(target: OwnedTarget, *args: str) -> subprocess.CompletedProcess[str]:
+def migrate(
+    run: Runner, target: OwnedTarget, *args: str
+) -> subprocess.CompletedProcess[str]:
+    verify_running(run, target)
     env = {
         **os.environ,
         DATABASE_URL_ENV: target.url.render_as_string(hide_password=False),
@@ -181,21 +221,52 @@ def _free_loopback_port() -> int:
 # --- Ownership checks (default run, no Docker) ------------------------------
 
 
+CID = "c" * 64
+OTHER_CID = "d" * 64
+PROJECT = f"{PROJECT_PREFIX}x1"
+PORT = 55999
+
+
 class RecordingRunner:
+    """Fake ``docker``: answers by substring match and records every call."""
+
     def __init__(self, responses: Mapping[str, str] | None = None) -> None:
         self.calls: list[list[str]] = []
         self.responses = dict(responses or {})
 
     def __call__(self, cmd: list[str], env: Mapping[str, str] | None) -> str:
         self.calls.append(cmd)
+        joined = " ".join(cmd)
         for key, value in self.responses.items():
-            if key in " ".join(cmd):
+            if key in joined:
                 return value
         return ""
 
     def mutated(self) -> bool:
-        verbs = {"up", "stop", "start", "down", "rm"}
+        verbs = {"up", "stop", "start", "restart", "down", "rm", "create"}
         return any(verbs & set(cmd) for cmd in self.calls)
+
+
+def _target() -> OwnedTarget:
+    return OwnedTarget(project=PROJECT, port=PORT, password="pw", container_id=CID)
+
+
+def _docker_state(
+    *,
+    listed: str = CID,
+    project: str = PROJECT,
+    service: str = "db",
+    mapped: str = f"{LOOPBACK}:{PORT}",
+    health: str = "healthy",
+) -> dict[str, str]:
+    """Responses describing the current Docker state of the test project."""
+    return {
+        f"-p {PROJECT} ps -a -q --no-trunc db": f"{listed}\n" if listed else "",
+        '.Config.Labels "com.docker.compose.project"': f"{project}\n",
+        '.Config.Labels "com.docker.compose.service"': f"{service}\n",
+        "docker port": f"{mapped}\n" if mapped else "",
+        ".State.Health.Status": f"{health}\n",
+    }
 
 
 @pytest.mark.parametrize("project", ["retailagent-dev", "other", PROJECT_PREFIX])
@@ -204,7 +275,7 @@ def test_provision_rejects_non_test_project_without_docker_calls(
 ) -> None:
     run = RecordingRunner()
     with pytest.raises(UnsafeTargetError):
-        provision(run, project, 55999, "pw")
+        provision(run, project, PORT, "pw")
     assert run.calls == []
 
 
@@ -212,47 +283,92 @@ def test_provision_rejects_non_test_project_without_docker_calls(
 def test_provision_rejects_preexisting_resources_before_mutation(
     existing: str,
 ) -> None:
-    run = RecordingRunner({f"docker {existing}": "abc123\n"})
+    run = RecordingRunner({f"docker {existing} -q --filter": "abc123\n"})
     with pytest.raises(UnsafeTargetError):
-        provision(run, f"{PROJECT_PREFIX}x1", 55999, "pw")
+        provision(run, PROJECT, PORT, "pw")
     assert not run.mutated()
 
 
-def _owned_responses(project: str, label: str, mapped: str) -> dict[str, str]:
-    return {
-        f"-p {project} ps -q db": "c0ffee\n",
-        "docker inspect": f"{label}\n",
-        f"-p {project} port db 5432": f"{mapped}\n",
-    }
+def test_provision_captures_full_container_id() -> None:
+    run = RecordingRunner(_docker_state())
+    target = provision(run, PROJECT, PORT, "pw")
+    assert target.container_id == CID
+
+
+UNSAFE_STATES: dict[str, dict[str, str]] = {
+    "replaced": {"listed": OTHER_CID},
+    "missing": {"listed": ""},
+    "duplicated": {"listed": f"{CID}\n{OTHER_CID}"},
+    "foreign-project": {"project": "retailagent-dev"},
+    "foreign-service": {"service": "api"},
+}
+UNSAFE_RUNNING_STATES: dict[str, dict[str, str]] = {
+    **UNSAFE_STATES,
+    "public-port": {"mapped": f"0.0.0.0:{PORT}"},
+    "other-port": {"mapped": f"{LOOPBACK}:55432"},
+}
 
 
 @pytest.mark.parametrize(
-    ("label", "mapped"),
-    [
-        ("retailagent-dev", f"{LOOPBACK}:55999"),
-        (f"{PROJECT_PREFIX}x1", "0.0.0.0:55999"),
-        (f"{PROJECT_PREFIX}x1", f"{LOOPBACK}:55432"),
-    ],
+    "state", UNSAFE_RUNNING_STATES.values(), ids=list(UNSAFE_RUNNING_STATES)
 )
-def test_stop_refuses_unverified_target(label: str, mapped: str) -> None:
-    target = OwnedTarget(project=f"{PROJECT_PREFIX}x1", port=55999, password="pw")
-    run = RecordingRunner(_owned_responses(target.project, label, mapped))
+def test_stop_refuses_unverified_target(state: dict[str, str]) -> None:
+    run = RecordingRunner(_docker_state(**state))
     with pytest.raises(UnsafeTargetError):
-        stop_db(run, target)
+        stop_db(run, _target())
     assert not run.mutated()
 
 
-def test_stop_runs_only_for_verified_target() -> None:
-    target = OwnedTarget(project=f"{PROJECT_PREFIX}x1", port=55999, password="pw")
-    run = RecordingRunner(
-        _owned_responses(target.project, target.project, f"{LOOPBACK}:55999")
-    )
-    stop_db(run, target)
-    assert run.calls[-1] == _compose(target.project, "stop", "db")
+@pytest.mark.parametrize("state", UNSAFE_STATES.values(), ids=list(UNSAFE_STATES))
+def test_start_refuses_unverified_target(state: dict[str, str]) -> None:
+    run = RecordingRunner(_docker_state(**{"mapped": "", **state}))
+    with pytest.raises(UnsafeTargetError):
+        start_db(run, _target())
+    assert not run.mutated()
+
+
+@pytest.mark.parametrize("state", UNSAFE_STATES.values(), ids=list(UNSAFE_STATES))
+def test_teardown_refuses_unverified_target(state: dict[str, str]) -> None:
+    run = RecordingRunner(_docker_state(**state))
+    with pytest.raises(UnsafeTargetError):
+        teardown(run, _target())
+    assert not run.mutated()
+
+
+@pytest.mark.parametrize(
+    "state", UNSAFE_RUNNING_STATES.values(), ids=list(UNSAFE_RUNNING_STATES)
+)
+def test_migration_refuses_unverified_target(
+    state: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alembic_calls: list[object] = []
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: alembic_calls.append(a))
+    run = RecordingRunner(_docker_state(**state))
+    with pytest.raises(UnsafeTargetError):
+        migrate(run, _target(), "upgrade", "head")
+    assert alembic_calls == []
+
+
+def test_verified_target_is_stopped_and_restarted_by_captured_id() -> None:
+    target = _target()
+    stop_run = RecordingRunner(_docker_state())
+    stop_db(stop_run, target)
+    assert stop_run.calls[-1] == ["docker", "stop", CID]
+
+    start_run = RecordingRunner(_docker_state())
+    start_db(start_run, target)
+    assert ["docker", "start", CID] in start_run.calls
+    assert not any("up" in cmd for cmd in start_run.calls)
+
+
+def test_teardown_of_verified_target_keeps_orphans_and_volume() -> None:
+    run = RecordingRunner(_docker_state())
+    teardown(run, _target())
+    assert run.calls[-1] == _compose(PROJECT, "down")
 
 
 def test_target_repr_hides_password() -> None:
-    target = OwnedTarget(project=f"{PROJECT_PREFIX}x1", port=1, password="s3cret")
+    target = OwnedTarget(project=PROJECT, port=1, password="s3cret", container_id=CID)
     assert "s3cret" not in repr(target)
     assert "s3cret" not in repr(target.url)
 
@@ -266,7 +382,10 @@ def target() -> Iterator[OwnedTarget]:
     owned = provision(
         _docker, project, _free_loopback_port(), secrets.token_urlsafe(24)
     )
-    print(f"\n[it] project={owned.project} port={owned.port} volume={owned.volume}")
+    print(
+        f"\n[it] project={owned.project} port={owned.port} "
+        f"container={owned.container_id[:12]} volume={owned.volume}"
+    )
     try:
         yield owned
     finally:
@@ -276,7 +395,7 @@ def target() -> Iterator[OwnedTarget]:
 
 @pytest.fixture(scope="module")
 def migrated(target: OwnedTarget) -> OwnedTarget:
-    first = migrate(target, "upgrade", "head")
+    first = migrate(_docker, target, "upgrade", "head")
     assert first.returncode == 0, first.stderr
     return target
 
@@ -325,9 +444,9 @@ def test_compose_rejects_missing_or_empty_password_before_creating_resources() -
 
 @pytest.mark.integration
 def test_fresh_migration_is_repeatable_and_tracked(migrated: OwnedTarget) -> None:
-    repeat = migrate(migrated, "upgrade", "head")
+    repeat = migrate(_docker, migrated, "upgrade", "head")
     assert repeat.returncode == 0, repeat.stderr
-    current = migrate(migrated, "current")
+    current = migrate(_docker, migrated, "current")
     assert current.returncode == 0
     assert "0001_baseline (head)" in current.stdout
     assert _revision(migrated) == ["0001_baseline"]

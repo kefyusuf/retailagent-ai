@@ -74,6 +74,8 @@ def test_readiness_is_unavailable_with_invalid_database_configuration() -> None:
         "postgresql+asyncpg://user:s3cret@127.0.0.1/db",
         "postgresql+psycopg://user:REPLACE_ME@127.0.0.1/db",
         "postgresql+psycopg://user@127.0.0.1/db",
+        "postgresql+psycopg://user:s3cret@127.0.0.1:abc/db",
+        "postgresql+psycopg://user:s3cret@127.0.0.1:99999/db",
     ],
 )
 def test_unsupported_database_configuration_stays_live_but_unready(

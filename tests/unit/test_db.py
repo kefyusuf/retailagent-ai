@@ -76,6 +76,42 @@ def test_migrations_reject_invalid_url_before_connecting() -> None:
     assert not (REPO_ROOT / "s3cret.db").exists()
 
 
+@pytest.mark.parametrize("port", ["abc", "", "1e3", "0", "-1", "65536", "99999"])
+def test_malformed_or_out_of_range_port_is_rejected_without_echo(port: str) -> None:
+    with pytest.raises(DatabaseConfigError) as info:
+        parse_database_url(f"postgresql+psycopg://user:s3cret@localhost:{port}/db")
+    assert "s3cret" not in str(info.value)
+    assert info.value.__cause__ is None
+
+
+@pytest.mark.parametrize("port", ["1", "5432", "65535"])
+def test_valid_port_is_accepted(port: str) -> None:
+    url = parse_database_url(f"postgresql+psycopg://user:pw@localhost:{port}/db")
+    assert url.port == int(port)
+
+
+@pytest.mark.parametrize("port", ["abc", "99999"])
+def test_migrations_reject_invalid_port_before_connecting(port: str) -> None:
+    env = {
+        **os.environ,
+        DATABASE_URL_ENV: f"postgresql+psycopg://user:s3cret@127.0.0.1:{port}/db",
+    }
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "port" in result.stderr
+    assert "s3cret" not in result.stdout + result.stderr
+    assert "Traceback" not in result.stderr
+    assert "connection" not in result.stderr.lower()
+
+
 def test_migrations_require_configured_url() -> None:
     env = {k: v for k, v in os.environ.items() if k != DATABASE_URL_ENV}
     result = subprocess.run(

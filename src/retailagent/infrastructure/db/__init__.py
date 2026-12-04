@@ -19,6 +19,7 @@ PING_TIMEOUT_SECONDS = 3.0
 
 SUPPORTED_DRIVERNAME = "postgresql+psycopg"
 PASSWORD_PLACEHOLDER = "REPLACE_ME"
+MAX_PORT = 65535
 
 
 class DatabaseConfigError(ValueError):
@@ -36,6 +37,12 @@ def parse_database_url(raw: str) -> URL:
         url = make_url(raw)
     except ArgumentError:
         raise DatabaseConfigError("database URL could not be parsed") from None
+    except ValueError:
+        # SQLAlchemy 2.1.9 converts the port with int(); a non-numeric or
+        # empty port raises a bare ValueError.
+        raise DatabaseConfigError("database URL port must be a number") from None
+    if url.port is not None and not 1 <= url.port <= MAX_PORT:
+        raise DatabaseConfigError(f"database URL port must be between 1 and {MAX_PORT}")
     if url.drivername != SUPPORTED_DRIVERNAME:
         raise DatabaseConfigError(
             f"database URL must use the {SUPPORTED_DRIVERNAME} driver"
