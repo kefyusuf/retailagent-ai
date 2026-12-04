@@ -18,13 +18,20 @@ Supported subset
   construction): a Pydantic v2 model whose own config is ``strict=True`` and
   ``extra="forbid"``, with no custom validators or serializers. Every field
   type is one of ``str``, ``int``, ``float``, ``bool``, a ``Literal`` of
-  ``str``/``int``/``bool`` values, another model of this same subset (nested
+  ``str`` values only (strict mode still coerces ``true``/``1.0`` to a
+  numeric literal), another model of this same subset (nested
   configs do not inherit, so each nested model is checked itself),
   ``list[T]`` of a supported ``T``, or ``T | None``. Rejected: ``Any``,
   mappings, other unions, sets, tuples, ``json_schema_extra``, field-level
   overrides (``strict=False``, ``BeforeValidator``, ``PlainValidator``,
   ``SkipValidation``, ``WithJsonSchema`` and any other unlisted metadata) and
-  nesting deeper than 8 models. Field metadata is an allowlist: numeric and
+  nesting deeper than 8 models, ``default_factory``, and defaults on a model
+  whose config does not set ``validate_default=True`` (Pydantic skips default
+  validation otherwise, so an invalid default would pass). Classes may not
+  define custom schema or validation hooks
+  (``__get_pydantic_core_schema__``, ``__get_pydantic_json_schema__``,
+  ``model_post_init``, ``model_validate*``, ``model_json_schema``), and the
+  generated schema must forbid additional properties at every object level. Field metadata is an allowlist: numeric and
   length constraints, ``pattern``, ``strict=True`` and
   ``allow_inf_nan=False``. The offered
   ``json_schema()`` is generated once by Pydantic from the same model that
@@ -310,8 +317,8 @@ def _supported_type(annotation: object, depth: int) -> bool:
     if isinstance(annotation, type) and issubclass(annotation, BaseModel):
         return _supported_model(annotation, depth + 1)
     origin, args = get_origin(annotation), get_args(annotation)
-    if origin is Literal:
-        return all(type(a) in (str, int, bool) for a in args)
+    if origin is Literal:  # strict mode still coerces numeric/bool literals
+        return all(type(a) is str for a in args)
     if origin is list and len(args) == 1:
         return _supported_type(args[0], depth)
     if origin in (Union, types.UnionType):
@@ -330,6 +337,11 @@ def _supported_model(schema: type[BaseModel], depth: int) -> bool:
         or config.get("json_schema_extra") is not None
     ):
         return False
+    # Custom schema or validation hooks can reopen the subset; reject them.
+    for klass in schema.__mro__[: schema.__mro__.index(BaseModel)]:
+        if _HOOKS & set(vars(klass)):
+            return False
+    has_default = False
     decorators = schema.__pydantic_decorators__
     if any(
         (
@@ -344,13 +356,44 @@ def _supported_model(schema: type[BaseModel], depth: int) -> bool:
     ):
         return False
     for info in schema.model_fields.values():
-        if info.json_schema_extra is not None:
+        if info.json_schema_extra is not None or info.default_factory is not None:
             return False
+        if not info.is_required():
+            has_default = True
+            if info.validate_default is False:
+                return False
         if not all(_supported_metadata(m) for m in info.metadata):
             return False
         if not _supported_type(info.annotation, depth):
             return False
-    return True
+    # Pydantic does not validate defaults unless asked; require it.
+    return not has_default or config.get("validate_default") is True
+
+
+_HOOKS = frozenset(
+    {
+        "__get_pydantic_core_schema__",
+        "__get_pydantic_json_schema__",
+        "model_post_init",
+        "model_validate",
+        "model_validate_json",
+        "model_validate_strings",
+        "model_json_schema",
+    }
+)
+
+
+def _closed_schema(node: object) -> bool:
+    """Every object in the generated schema forbids additional properties."""
+    if isinstance(node, list):
+        return all(_closed_schema(item) for item in node)
+    if not isinstance(node, dict):
+        return True
+    if (node.get("type") == "object" or "properties" in node) and node.get(
+        "additionalProperties"
+    ) is not False:
+        return False
+    return all(_closed_schema(value) for value in node.values())
 
 
 def _strict_model(schema: object) -> tuple[type[BaseModel], dict[str, Any], int]:
@@ -361,6 +404,7 @@ def _strict_model(schema: object) -> tuple[type[BaseModel], dict[str, Any], int]
     try:
         supported = _supported_model(schema, 1)
         generated = schema.model_json_schema()
+        supported = supported and _closed_schema(generated)
         size = len(canonical_json(generated).encode("utf-8"))
     except Exception:  # noqa: BLE001 - trusted code failed; normalized
         supported = False

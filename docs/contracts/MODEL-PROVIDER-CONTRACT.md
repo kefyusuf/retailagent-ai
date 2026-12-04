@@ -20,7 +20,7 @@ Benchmark same versioned dataset, prompts, tool schemas, seed where supported, a
   - Models have no custom validators, serializers or computed fields.
   - Supported field types:
     - `str`, `int`, `float`, `bool`
-    - a `Literal` of str, int or bool values
+    - a `Literal` of str values only. Pydantic strict mode still turns `true` and `1.0` into a numeric literal such as `Literal[1]`, so numeric and bool literals are rejected.
     - a nested model of the same subset, at most 8 levels deep
     - `list[T]` of a supported `T`
     - `T | None`
@@ -29,7 +29,10 @@ Benchmark same versioned dataset, prompts, tool schemas, seed where supported, a
   - Field metadata is an allowlist: numeric and length constraints, `pattern`, `strict=True` and `allow_inf_nan=False`.
   - Rejected:
     - `Any`, mappings, other unions, sets and tuples
-    - `json_schema_extra`
+    - `json_schema_extra` and `default_factory`
+    - any default on a model whose config does not set `validate_default=True`. Pydantic does not validate defaults otherwise, so `q: int = Field(-1, ge=0)` would yield -1 on missing input. Validated defaults, including `None` for `T | None` and nested model defaults, are supported.
+    - classes that define custom schema or validation hooks: `__get_pydantic_core_schema__`, `__get_pydantic_json_schema__`, `model_post_init`, `model_validate*` and `model_json_schema`
+    - any generated schema in which some object level does not forbid additional properties
     - field-level overrides: `strict=False`, `BeforeValidator`, `PlainValidator`, `SkipValidation`, `WithJsonSchema`, and any other metadata not on the allowlist
   - The offered JSON Schema is generated once, from the same model that validates the data. It is closed (`additionalProperties: false`) at every object level and is at most 8 KiB as canonical JSON. A generation failure is a safe `INVALID_REQUEST`.
   - Model JSON is parsed by the standard library. The parser rejects:
@@ -43,9 +46,10 @@ Benchmark same versioned dataset, prompts, tool schemas, seed where supported, a
 - Names: `ToolSpec.name` and `OutputSpec.name` are wire names that fully match `[a-z][a-z0-9_]{0,63}`, so a trailing newline is rejected. A naming rule is proposed here but not implemented, and it needs owner approval:
   - The dotted names in [TOOL-CONTRACT.md](TOOL-CONTRACT.md) (`inventory.get_positions`) remain the logical names.
   - The wire name replaces each `.` with `__`, so `inventory.get_positions` becomes `inventory__get_positions`.
-  - Logical segments never contain `__`, so the mapping is deterministic and reversible.
+  - Each logical segment is lowercase ASCII words of letters and digits joined by single underscores. A segment starts with a letter and has no leading, trailing or double underscore, so the mapping is deterministic and reversible.
+  - The wire name is at most 64 characters, and registration rejects any collision.
 
-  The tool registry that applies this rule belongs to M3-02.
+  This rule was accepted in principle by review 6196240266, and the owner keeps final acceptance. The tool registry that applies it belongs to M3-02.
 - Request text: every string must be valid UTF-8, and the request is at most 256 KiB as UTF-8. That covers every transmitted field: roles, content, tool-call IDs, tool names, descriptions and schemas, and the output name and schema.
   - The parsed value is then validated in Pydantic strict Python mode, so there is no int/bool/str coercion.
   - This is not a general JSON Schema 2020-12 validator, and no provider dialect is claimed.

@@ -772,7 +772,9 @@ class ClosedParentOfLoose(BaseModel):
 class NestedArgs(BaseModel):
     """Supported: nested closed model, list of closed models, optional scalar."""
 
-    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+    model_config = ConfigDict(
+        strict=True, extra="forbid", frozen=True, validate_default=True
+    )
     child: ClosedChild
     items: list[ClosedChild]
     label: str | None = None
@@ -923,7 +925,7 @@ def test_invalid_unicode_and_inexact_names_are_invalid_requests(build: Any) -> N
 
 
 class FloatOut(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid")
+    model_config = ConfigDict(strict=True, extra="forbid", validate_default=True)
     ratio: float
     name: str = "x"
 
@@ -1220,3 +1222,118 @@ def test_constraint_metadata_is_supported() -> None:
 def test_unrecognised_finish_reason_types_are_invalid_responses() -> None:
     model = _model(ScriptStep(_text(finish_reason=["stop"])))
     assert _error(model, _request()).code is ErrorCode.INVALID_RESPONSE
+
+
+# Review 6196240266, residual F-M301-01: defaults, default_factory, Literal,
+# custom schema and validation hooks.
+
+
+def _validated_closed(name: str, **fields: Any) -> type[BaseModel]:
+    return create_model(  # type: ignore[call-overload, no-any-return]
+        name,
+        __config__=ConfigDict(strict=True, extra="forbid", validate_default=True),
+        **fields,
+    )
+
+
+class UnvalidatedDefaultChild(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    q: Annotated[int, Field(ge=0)] = -1
+
+
+class CustomCoreSchema(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    x: int
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, core_schema: Any, handler: Any) -> Any:
+        schema = handler(core_schema)
+        schema["additionalProperties"] = True
+        return schema
+
+
+class CustomPostInit(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    x: int
+
+    def model_post_init(self, context: Any, /) -> None:
+        object.__setattr__(self, "x", -1)
+
+
+RESIDUAL_UNSUPPORTED = [
+    _closed("UnvalidatedDefault", q=(Annotated[int, Field(ge=0)], -1)),
+    _closed("UnvalidatedNoneDefault", q=(int | None, None)),
+    _validated_closed("NestedUnvalidatedDefault", child=(UnvalidatedDefaultChild, ...)),
+    _validated_closed("Factory", q=(list[int], Field(default_factory=list))),
+    _validated_closed("IntLiteral", x=(Literal[1], ...)),
+    _validated_closed("BoolLiteral", x=(Literal[True], ...)),
+    _validated_closed("MixedLiteral", x=(Literal["a", 1], ...)),
+    CustomCoreSchema,
+    CustomPostInit,
+]
+
+
+@pytest.mark.parametrize("schema", RESIDUAL_UNSUPPORTED)
+@pytest.mark.parametrize("kind", ["tool", "output"])
+def test_unvalidated_defaults_factories_numeric_literals_and_hooks_are_rejected(
+    schema: type[BaseModel], kind: str
+) -> None:
+    with pytest.raises(ModelError) as caught:
+        if kind == "tool":
+            ToolSpec("residual", "Residual schema.", schema)
+        else:
+            OutputSpec("residual", schema)
+    assert caught.value.code is ErrorCode.INVALID_REQUEST
+
+
+class DefaultsChild(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", validate_default=True)
+    n: Annotated[int, Field(ge=0)] = 0
+
+
+class DefaultsOk(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", validate_default=True)
+    label: str | None = None
+    count: Annotated[int, Field(ge=0)] = 3
+    kind: Literal["a", "b"] = "a"
+    child: DefaultsChild
+
+
+@pytest.mark.parametrize("kind", ["tool", "output"])
+def test_validated_defaults_and_optional_fields_are_preserved(kind: str) -> None:
+    payload = '{"child": {}}'
+    if kind == "tool":
+        spec = ToolSpec("defaults", "Defaults.", DefaultsOk)
+        raw = _tool_response(RawToolCall("c-1", "defaults", payload))
+        value = _call(_model(ScriptStep(raw)), _request(tools=(spec,))).calls[0]
+        value = value.arguments
+    else:
+        out = OutputSpec("defaults", DefaultsOk)
+        raw = _text(text=None, structured_json=payload)
+        value = _call(_model(ScriptStep(raw)), _request(output=out)).value
+    assert (value.label, value.count, value.kind) == (None, 3, "a")
+    assert value.child == DefaultsChild(n=0)
+
+
+def test_invalid_default_with_validation_fails_closed_when_field_is_missing() -> None:
+    bad = _validated_closed("BadDefault", q=(Annotated[int, Field(ge=0)], -1))
+    for build in (
+        lambda: OutputSpec("bad", bad),
+        lambda: ToolSpec("bad", "Bad default.", bad),
+    ):
+        # Accepted subset, but a missing field never yields the invalid default.
+        spec = build()
+        if isinstance(spec, OutputSpec):
+            model = _model(ScriptStep(_text(text=None, structured_json="{}")))
+            error = _error(model, _request(output=spec))
+        else:
+            raw = _tool_response(RawToolCall("c-1", "bad", "{}"))
+            error = _error(_model(ScriptStep(raw)), _request(tools=(spec,)))
+        assert error.code is ErrorCode.INVALID_RESPONSE
+
+
+@pytest.mark.parametrize("value", ["true", "1.0", "1"])
+def test_string_literals_never_accept_other_json_types(value: str) -> None:
+    out = OutputSpec("lit", _validated_closed("StrLit", x=(Literal["1"], ...)))
+    model = _model(ScriptStep(_text(text=None, structured_json=f'{{"x": {value}}}')))
+    assert _error(model, _request(output=out)).code is ErrorCode.INVALID_RESPONSE
