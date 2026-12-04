@@ -19,9 +19,15 @@ from retailagent.security.identity import Identity
 
 
 class Permission(StrEnum):
-    """Permission vocabulary. Read-only until approvals exist (M7)."""
+    """Permission vocabulary. Read-only until approvals exist (M7).
+
+    ``inventory:simulate`` allows a side-effect-free transfer calculation
+    (D1); it grants no write.
+    """
 
     INVENTORY_READ = "inventory:read"
+    SALES_READ = "sales:read"
+    INVENTORY_SIMULATE = "inventory:simulate"
 
 
 @dataclass(frozen=True, slots=True)

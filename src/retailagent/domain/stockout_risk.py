@@ -66,6 +66,54 @@ class StockoutRisk:
     risk_units: int | None
 
 
+@dataclass(frozen=True, slots=True)
+class SalesWindow:
+    """Completed-sales history for one location/SKU over the 14-date window.
+    ``total_units`` is ``None`` when any window date has no row."""
+
+    window_start: date
+    window_end: date
+    observed_days: int
+    missing_dates: tuple[date, ...]
+    total_units: int | None
+
+
+def summarize_sales_window(
+    location_id: str,
+    sku_id: str,
+    sales: Iterable[DailySales],
+    as_of_business_date: date,
+) -> SalesWindow:
+    """Window rules shared by the risk calculation and the velocity tool.
+    Invalid input raises ``DomainValueError``."""
+    as_of = require_business_date("as_of_business_date", as_of_business_date)
+    try:
+        window_start = as_of - timedelta(days=WINDOW_DAYS)
+    except OverflowError:
+        raise DomainValueError("as_of_business_date is out of range") from None
+    window_end = as_of - timedelta(days=1)
+    by_date: dict[date, int] = {}
+    for row in sales:
+        if not isinstance(row, DailySales):
+            raise DomainValueError("sales rows must be DailySales")
+        if (row.location_id, row.sku_id) != (location_id, sku_id):
+            raise DomainValueError("sales row belongs to another location or SKU")
+        if not window_start <= row.business_date <= window_end:
+            continue
+        if row.business_date in by_date:
+            raise DomainValueError("duplicate sales row for a business date")
+        by_date[row.business_date] = row.units
+    window = [window_start + timedelta(days=i) for i in range(WINDOW_DAYS)]
+    missing = tuple(day for day in window if day not in by_date)
+    return SalesWindow(
+        window_start=window_start,
+        window_end=window_end,
+        observed_days=len(by_date),
+        missing_dates=missing,
+        total_units=None if missing else sum(by_date.values()),
+    )
+
+
 def calculate_stockout_risk(
     position: InventoryPosition,
     sales: Iterable[DailySales],
@@ -77,33 +125,16 @@ def calculate_stockout_risk(
         raise DomainValueError("position must be an InventoryPosition")
     as_of = require_business_date("as_of_business_date", as_of_business_date)
     try:
-        window_start = as_of - timedelta(days=WINDOW_DAYS)
         horizon_end = as_of + timedelta(days=HORIZON_DAYS - 1)
     except OverflowError:
         raise DomainValueError("as_of_business_date is out of range") from None
-    window_end = as_of - timedelta(days=1)
-
-    by_date: dict[date, int] = {}
-    for row in sales:
-        if not isinstance(row, DailySales):
-            raise DomainValueError("sales rows must be DailySales")
-        if (row.location_id, row.sku_id) != (position.location_id, position.sku_id):
-            raise DomainValueError("sales row belongs to another location or SKU")
-        if not window_start <= row.business_date <= window_end:
-            continue
-        if row.business_date in by_date:
-            raise DomainValueError("duplicate sales row for a business date")
-        by_date[row.business_date] = row.units
-
-    window = [window_start + timedelta(days=i) for i in range(WINDOW_DAYS)]
-    missing = tuple(day for day in window if day not in by_date)
-    total: int | None = None
+    window = summarize_sales_window(position.location_id, position.sku_id, sales, as_of)
+    total = window.total_units
     velocity: Fraction | None = None
     projected: int | None = None
     risk: int | None = None
     status = StockoutStatus.INSUFFICIENT_HISTORY
-    if not missing:
-        total = sum(by_date.values())
+    if total is not None:
         velocity = Fraction(total, WINDOW_DAYS)
         # ceil(total * HORIZON / WINDOW) for non-negative integers, no floats.
         projected = -(-total * HORIZON_DAYS // WINDOW_DAYS)
@@ -117,13 +148,13 @@ def calculate_stockout_risk(
         snapshot_version=position.version,
         snapshot_observed_at=position.observed_at,
         as_of_business_date=as_of,
-        window_start=window_start,
-        window_end=window_end,
+        window_start=window.window_start,
+        window_end=window.window_end,
         horizon_start=as_of,
         horizon_end=horizon_end,
         status=status,
-        observed_days=len(by_date),
-        missing_dates=missing,
+        observed_days=window.observed_days,
+        missing_dates=window.missing_dates,
         available_units=position.available,
         total_sales_units=total,
         daily_velocity=velocity,

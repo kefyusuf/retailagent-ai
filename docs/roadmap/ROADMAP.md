@@ -1,5 +1,5 @@
 # Roadmap
-Status: Proposed. M1 closed (owner accepted; main CI run 47326386021 passed at 1f7427c). M2 closed (owner accepted; M2-01..M2-04 and remediation #22 merged; main CI run 47360071289 passed at a5e0b41, see [M2 domain review](../engineering/M2-DOMAIN-REVIEW.md)). M3 in progress (M3-01 in review); M4 and later not started.
+Status: Proposed. M1 closed (owner accepted; main CI run 47326386021 passed at 1f7427c). M2 closed (owner accepted; M2-01..M2-04 and remediation #22 merged; main CI run 47360071289 passed at a5e0b41, see [M2 domain review](../engineering/M2-DOMAIN-REVIEW.md)). M3 in progress: M3-01 accepted and merged (PR #27, reviewed head 5d15380, main CI run 47419981389 passed at 180fdaa, tree 52a7532: 919 unit, 76 PostgreSQL integration); M3-02 in review; M4 and later not started.
 
 | ID | Deliverable | Depends | Estimate (h) | Exit gate |
 |---|---|---|---:|---|
