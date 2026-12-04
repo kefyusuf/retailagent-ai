@@ -1,0 +1,160 @@
+# M1-05 foundation gate: one standard GitHub-hosted Linux job, read-only token,
+# no secrets, no deployment. Every external action is pinned to a full commit
+# SHA (release tag in the trailing comment), verified against its upstream repo.
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  foundation-gate:
+    name: foundation-gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      UV_VERSION: "0.13.5"
+      PYTHON_VERSION: "3.13.15"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: false
+
+      - name: Record tested commit and toolchain
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          EVIDENCE="$RUNNER_TEMP/evidence"
+          echo "EVIDENCE=$EVIDENCE" >> "$GITHUB_ENV"
+          mkdir -p "$EVIDENCE"
+          {
+            echo "run_url=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}"
+            echo "event=${EVENT_NAME}"
+            echo "tested_sha=$(git rev-parse HEAD)"
+            echo "tested_tree=$(git rev-parse 'HEAD^{tree}')"
+            echo "pr_head_sha=${PR_HEAD_SHA:-n/a}"
+            echo "pr_base_sha=${PR_BASE_SHA:-n/a}"
+            echo "uv=$(uv --version)"
+            echo "python=$(uv run --no-project python -c 'import platform; print(platform.python_version())')"
+            echo "docker=$(docker version --format '{{.Server.Version}}')"
+            echo "compose=$(docker compose version --short)"
+          } | tee "$EVIDENCE/summary.txt"
+
+      - name: Lock is current
+        run: uv lock --check
+
+      - name: Locked sync
+        run: uv sync --locked
+
+      - name: Unit and security regression tests
+        run: |
+          uv run --locked pytest -q --junitxml="$EVIDENCE/unit.xml" \
+            | tee "$EVIDENCE/unit.txt"
+
+      - name: Ruff lint
+        run: uv run --locked ruff check .
+
+      - name: Ruff format
+        run: uv run --locked ruff format --check .
+
+      - name: Mypy (strict)
+        run: uv run --locked mypy src
+
+      - name: Dependency vulnerability audit (locked, linux, Python 3.13)
+        run: |
+          uv audit --locked --preview-features audit-command \
+            --python-platform x86_64-unknown-linux-gnu --python-version 3.13 \
+            | tee "$EVIDENCE/audit.txt"
+
+      - name: Build
+        run: |
+          rm -rf dist
+          uv build
+          ls dist
+
+      - name: Compose configuration (synthetic password, fail closed when unset)
+        run: |
+          pw="$(openssl rand -hex 24)"
+          echo "::add-mask::$pw"
+          RETAILAGENT_DB_PASSWORD="$pw" docker compose config --quiet
+          if RETAILAGENT_DB_PASSWORD= docker compose config --quiet 2>/dev/null; then
+            echo "compose accepted an empty password" >&2
+            exit 1
+          fi
+
+      - name: Real PostgreSQL integration tests
+        timeout-minutes: 8
+        run: |
+          uv run --locked pytest -m integration -q --junitxml="$EVIDENCE/integration.xml" \
+            | tee "$EVIDENCE/integration.txt"
+
+      - name: Isolated wheel install and loopback health smoke
+        timeout-minutes: 4
+        run: |
+          version="$(uv version --short)"
+          wheel="$PWD/dist/retailagent_ai-${version}-py3-none-any.whl"
+          test -f "$wheel"
+          smoke="$RUNNER_TEMP/wheel-smoke"
+          mkdir -p "$smoke"
+          uv export --locked --no-dev --no-emit-project --format requirements-txt \
+            -o "$smoke/requirements.txt"
+          cd "$smoke"
+          uv venv --python "$PYTHON_VERSION" .venv
+          uv pip install --python .venv --require-hashes -r requirements.txt
+          uv pip install --python .venv --no-deps "$wheel"
+          .venv/bin/python -I -c "import retailagent, retailagent.api.app; print('wheel', retailagent.__version__)"
+          .venv/bin/python -I -m uvicorn retailagent.api.app:create_app --factory \
+            --host 127.0.0.1 --port 18080 > uvicorn.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:18080/health/live > /dev/null && break
+            sleep 1
+          done
+          live="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/health/live)"
+          ready="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/health/ready)"
+          echo "health/live=$live health/ready=$ready (no database configured)" \
+            | tee -a "$EVIDENCE/summary.txt"
+          test "$live" = 200
+          test "$ready" = 503
+
+      - name: Evidence summary
+        if: always()
+        run: |
+          {
+            echo "unit: $(tail -n 1 "$EVIDENCE/unit.txt" 2>/dev/null || echo 'NOT RUN')"
+            echo "integration: $(tail -n 1 "$EVIDENCE/integration.txt" 2>/dev/null || echo 'NOT RUN')"
+            echo "audit: $(tail -n 1 "$EVIDENCE/audit.txt" 2>/dev/null || echo 'NOT RUN')"
+          } | tee -a "$EVIDENCE/summary.txt"
+          cat "$EVIDENCE/summary.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: foundation-evidence-${{ github.sha }}
+          path: ${{ env.EVIDENCE }}
+          retention-days: 7
+          if-no-files-found: error
