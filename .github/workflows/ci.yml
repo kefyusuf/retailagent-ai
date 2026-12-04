@@ -85,7 +85,7 @@ jobs:
       - name: Dependency vulnerability audit (locked, linux, Python 3.13)
         run: |
           uv audit --locked --preview-features audit-command \
-            --python-platform x86_64-unknown-linux-gnu --python-version 3.13 \
+            --python-platform x86_64-unknown-linux-gnu --python-version 3.13 2>&1 \
             | tee "$EVIDENCE/audit.txt"
 
       - name: Build
