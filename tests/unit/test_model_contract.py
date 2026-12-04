@@ -1,0 +1,735 @@
+"""M3-01 model contract, gateway and scripted adapter. Offline only."""
+
+import asyncio
+import json
+import socket
+from typing import Annotated, Any
+
+import pytest
+from pydantic import BaseModel, ConfigDict, Field
+
+from retailagent.models.contract import (
+    CONTRACT_VERSION,
+    Capability,
+    CostStatus,
+    ErrorCode,
+    FinishReason,
+    Message,
+    ModelAdapterError,
+    ModelCapabilities,
+    ModelError,
+    ModelRequest,
+    OutputSpec,
+    RawModelResponse,
+    RawToolCall,
+    RequestMode,
+    Role,
+    StructuredResult,
+    TextResult,
+    ToolCallsResult,
+    ToolSpec,
+    Usage,
+)
+from retailagent.models.gateway import call_model, estimate_reservation
+from retailagent.models.scripted import ScriptedModel, ScriptStep
+
+CANARY = "sk-canary-4f1c9e"  # must never appear in errors or metadata
+
+
+class ReadStockArgs(BaseModel):
+    """Synthetic read-only-shaped tool arguments (no tool is implemented)."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+    location_id: Annotated[str, Field(pattern=r"^store-\d{2}$")]
+    sku_id: Annotated[str, Field(pattern=r"^sku-\d{2}$")]
+
+
+class RiskSummary(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+    sku_id: Annotated[str, Field(pattern=r"^sku-\d{2}$")]
+    risk_units: Annotated[int, Field(ge=0)]
+    summary_tr: Annotated[str, Field(min_length=1, max_length=200)]
+
+
+READ_STOCK = ToolSpec(
+    name="read_stock",
+    description="Read one synthetic stock position.",
+    arguments=ReadStockArgs,
+)
+SUMMARY = OutputSpec(name="risk_summary", schema=RiskSummary)
+ALL_CAPS = frozenset(
+    {Capability.TEXT, Capability.TOOL_CALLING, Capability.STRUCTURED_OUTPUT}
+)
+
+
+def _caps(**kw: Any) -> ModelCapabilities:
+    values: dict[str, Any] = {
+        "adapter_id": "scripted",
+        "model_id": "scripted-1",
+        "capabilities": ALL_CAPS,
+        "max_context_tokens": 8192,
+        "max_output_tokens": 1024,
+        "external_data_transfer": False,
+    }
+    values.update(kw)
+    return ModelCapabilities(**values)
+
+
+def _request(**kw: Any) -> ModelRequest:
+    values: dict[str, Any] = {
+        "request_id": "req-0001",
+        "model_id": "scripted-1",
+        "messages": (
+            Message(Role.SYSTEM, "You summarise synthetic stock risk."),
+            Message(Role.USER, "store-01 için sku-01 riski nedir?"),
+        ),
+        "max_output_tokens": 256,
+        "token_budget": 2048,
+        "deadline_seconds": 5.0,
+    }
+    values.update(kw)
+    return ModelRequest(**values)
+
+
+def _text(text: str = "sku-01 için risk 30 birim.", **kw: Any) -> RawModelResponse:
+    values: dict[str, Any] = {
+        "finish_reason": "stop",
+        "text": text,
+        "provider_request_id": "prov-1",
+        "returned_model": "scripted-1",
+        "input_tokens": 40,
+        "output_tokens": 12,
+    }
+    values.update(kw)
+    return RawModelResponse(**values)
+
+
+def _model(*steps: ScriptStep, **caps: Any) -> ScriptedModel:
+    return ScriptedModel(_caps(**caps), steps)
+
+
+def _call(model: Any, request: ModelRequest) -> Any:
+    return asyncio.run(call_model(model, request))
+
+
+def _error(model: Any, request: ModelRequest) -> ModelError:
+    with pytest.raises(ModelError) as caught:
+        _call(model, request)
+    return caught.value
+
+
+# --- request validation (before any dispatch) ---------------------------------
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"request_id": ""},
+        {"request_id": "x" * 65},
+        {"request_id": " req"},
+        {"model_id": ""},
+        {"messages": ()},
+        {"messages": [Message(Role.USER, "hi")]},
+        {"messages": (Message(Role.USER, ""),)},
+        {"messages": (Message("root", "hi"),)},
+        {"messages": (Message(Role.USER, "x" * 32_001),)},
+        {"messages": tuple(Message(Role.USER, "hi") for _ in range(65))},
+        {"messages": (Message(Role.TOOL, "result"),)},
+        {"messages": (Message(Role.USER, "hi", tool_call_id="call-1"),)},
+        {"tools": [READ_STOCK]},
+        {"tools": (READ_STOCK, READ_STOCK)},
+        {"output": "risk_summary"},
+        {"max_output_tokens": 0},
+        {"max_output_tokens": True},
+        {"token_budget": -1},
+        {"token_budget": 10**400},
+        {"deadline_seconds": 0},
+        {"deadline_seconds": float("nan")},
+        {"deadline_seconds": float("inf")},
+        {"deadline_seconds": 10**400},
+        {"deadline_seconds": True},
+        {"external_transfer_approved": "yes"},
+    ],
+    ids=lambda o: f"{next(iter(o))}",
+)
+def test_invalid_requests_are_rejected_at_construction(
+    overrides: dict[str, Any],
+) -> None:
+    with pytest.raises(ModelError) as caught:
+        _request(**overrides)
+    assert caught.value.code is ErrorCode.INVALID_REQUEST
+    assert caught.value.retryable is False
+
+
+class LooseArgs(BaseModel):
+    location_id: str
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        lambda: ToolSpec("Read Stock", "bad name", ReadStockArgs),
+        lambda: ToolSpec("read_stock", "", ReadStockArgs),
+        lambda: ToolSpec("read_stock", "loose schema", LooseArgs),
+        lambda: ToolSpec("read_stock", "not a model", dict),
+        lambda: OutputSpec("risk summary", RiskSummary),
+        lambda: OutputSpec("risk_summary", LooseArgs),
+    ],
+)
+def test_trusted_specs_must_be_strict_closed_models(spec: Any) -> None:
+    with pytest.raises(ModelError) as caught:
+        spec()
+    assert caught.value.code is ErrorCode.INVALID_REQUEST
+
+
+def test_request_is_immutable_and_mode_is_derived() -> None:
+    request = _request(tools=(READ_STOCK,))
+    assert request.mode is RequestMode.TOOLS
+    assert _request(output=SUMMARY).mode is RequestMode.STRUCTURED
+    assert _request().mode is RequestMode.TEXT
+    with pytest.raises(AttributeError):
+        request.model_id = "other"  # type: ignore[misc]
+
+
+def test_schemas_are_derived_from_the_local_models() -> None:
+    schema = READ_STOCK.json_schema()
+    assert schema["additionalProperties"] is False
+    assert set(schema["required"]) == {"location_id", "sku_id"}
+    assert SUMMARY.json_schema()["properties"]["risk_units"]["minimum"] == 0
+
+
+# --- capabilities --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("request_kw", "caps_kw", "code"),
+    [
+        (
+            {"tools": (READ_STOCK,)},
+            {"capabilities": frozenset({Capability.TEXT})},
+            ErrorCode.UNSUPPORTED_CAPABILITY,
+        ),
+        (
+            {"output": SUMMARY},
+            {"capabilities": frozenset({Capability.TEXT})},
+            ErrorCode.UNSUPPORTED_CAPABILITY,
+        ),
+        (
+            {},
+            {"capabilities": frozenset({Capability.TOOL_CALLING})},
+            ErrorCode.UNSUPPORTED_CAPABILITY,
+        ),
+        ({"model_id": "other-model"}, {}, ErrorCode.UNSUPPORTED_CAPABILITY),
+        (
+            {"max_output_tokens": 2000, "token_budget": 4000},
+            {},
+            ErrorCode.UNSUPPORTED_CAPABILITY,
+        ),
+        ({}, {"external_data_transfer": True}, ErrorCode.DATA_TRANSFER_NOT_APPROVED),
+    ],
+)
+def test_unsupported_requests_never_reach_the_adapter(
+    request_kw: dict[str, Any], caps_kw: dict[str, Any], code: ErrorCode
+) -> None:
+    model = _model(ScriptStep(_text()), **caps_kw)
+    assert _error(model, _request(**request_kw)).code is code
+    assert model.calls == 0
+
+
+def test_approved_external_transfer_is_allowed() -> None:
+    model = _model(ScriptStep(_text()), external_data_transfer=True)
+    result = _call(model, _request(external_transfer_approved=True))
+    assert isinstance(result, TextResult)
+
+
+def test_capability_declaration_is_validated() -> None:
+    with pytest.raises(ModelError):
+        _caps(capabilities={Capability.TEXT})
+    with pytest.raises(ModelError):
+        _caps(capabilities=frozenset({Capability.TEXT, Capability.STREAMING}))
+    with pytest.raises(ModelError):
+        _caps(max_output_tokens=0)
+
+
+# --- successful normalized results --------------------------------------------
+
+
+def test_text_result_with_metadata_and_reconciled_usage() -> None:
+    model = _model(ScriptStep(_text(), expect_mode=RequestMode.TEXT))
+    result = _call(model, _request())
+    assert isinstance(result, TextResult)
+    assert result.text == "sku-01 için risk 30 birim."
+    meta = result.metadata
+    assert meta.contract_version == CONTRACT_VERSION
+    assert (meta.request_id, meta.adapter_id) == ("req-0001", "scripted")
+    assert (meta.requested_model, meta.returned_model) == ("scripted-1", "scripted-1")
+    assert meta.provider_request_id == "prov-1"
+    assert meta.finish_reason is FinishReason.STOP
+    assert meta.usage == Usage(input_tokens=40, output_tokens=12)
+    assert meta.usage_reconciled is True
+    assert meta.reserved_tokens == estimate_reservation(_request())
+    assert meta.cost is CostStatus.ZERO_OFFLINE
+    assert meta.elapsed_seconds >= 0
+
+
+def test_structured_result_is_validated_locally() -> None:
+    payload = json.dumps(
+        {"sku_id": "sku-01", "risk_units": 30, "summary_tr": "Risk 30 birim."},
+        ensure_ascii=False,
+    )
+    model = _model(
+        ScriptStep(
+            _text(text=None, structured_json=payload),
+            expect_mode=RequestMode.STRUCTURED,
+        )
+    )
+    result = _call(model, _request(output=SUMMARY))
+    assert isinstance(result, StructuredResult)
+    assert result.value == RiskSummary(
+        sku_id="sku-01", risk_units=30, summary_tr="Risk 30 birim."
+    )
+
+
+def test_tool_call_request_is_validated_but_never_executed() -> None:
+    calls = (
+        RawToolCall(
+            "call-1", "read_stock", '{"location_id":"store-01","sku_id":"sku-01"}'
+        ),
+        RawToolCall(
+            "call-2", "read_stock", '{"location_id":"store-02","sku_id":"sku-01"}'
+        ),
+    )
+    model = _model(
+        ScriptStep(
+            _text(text=None, finish_reason="tool_calls", tool_calls=calls),
+            expect_mode=RequestMode.TOOLS,
+        )
+    )
+    result = _call(model, _request(tools=(READ_STOCK,)))
+    assert isinstance(result, ToolCallsResult)
+    assert [(c.call_id, c.name) for c in result.calls] == [
+        ("call-1", "read_stock"),
+        ("call-2", "read_stock"),
+    ]
+    assert result.calls[0].arguments == ReadStockArgs(
+        location_id="store-01", sku_id="sku-01"
+    )
+    assert result.metadata.finish_reason is FinishReason.TOOL_CALLS
+
+
+def test_text_answer_is_allowed_when_tools_are_offered() -> None:
+    model = _model(ScriptStep(_text()))
+    assert isinstance(_call(model, _request(tools=(READ_STOCK,))), TextResult)
+
+
+# --- malformed or incompatible responses --------------------------------------
+
+
+def _tool_response(*calls: RawToolCall) -> RawModelResponse:
+    return _text(text=None, finish_reason="tool_calls", tool_calls=calls)
+
+
+GOOD_ARGS = '{"location_id":"store-01","sku_id":"sku-01"}'
+
+
+@pytest.mark.parametrize(
+    "calls",
+    [
+        (RawToolCall("call-1", "write_stock", GOOD_ARGS),),
+        (
+            RawToolCall("call-1", "read_stock", GOOD_ARGS),
+            RawToolCall("call-1", "read_stock", GOOD_ARGS),
+        ),
+        (RawToolCall("", "read_stock", GOOD_ARGS),),
+        (RawToolCall("c" * 65, "read_stock", GOOD_ARGS),),
+        (RawToolCall("call-1", "read_stock", '{"location_id":"store-01"}'),),
+        (
+            RawToolCall(
+                "call-1",
+                "read_stock",
+                '{"location_id":"store-01","sku_id":"sku-01","actor":"admin"}',
+            ),
+        ),
+        (RawToolCall("call-1", "read_stock", '{"location_id":1,"sku_id":"sku-01"}'),),
+        (
+            RawToolCall(
+                "call-1", "read_stock", '{"location_id":"store-01","sku_id":"sku-01"'
+            ),
+        ),
+        (
+            RawToolCall(
+                "call-1",
+                "read_stock",
+                '{"location_id":"store-01","sku_id":"sku-01","sku_id":"sku-02"}',
+            ),
+        ),
+        (RawToolCall("call-1", "read_stock", '["store-01","sku-01"]'),),
+        (
+            RawToolCall(
+                "call-1", "read_stock", '{"location_id":"store-01","sku_id":NaN}'
+            ),
+        ),
+        (RawToolCall("call-1", "read_stock", "[" * 40 + "]" * 40),),
+        (RawToolCall("call-1", "read_stock", " " * 20_000 + GOOD_ARGS),),
+        (RawToolCall("call-1", "read_stock", {"location_id": "store-01"}),),
+        tuple(RawToolCall(f"call-{i}", "read_stock", GOOD_ARGS) for i in range(9)),
+        (),
+    ],
+    ids=[
+        "unknown-tool",
+        "duplicate-id",
+        "empty-id",
+        "long-id",
+        "missing-field",
+        "extra-field",
+        "wrong-type",
+        "malformed-json",
+        "duplicate-key",
+        "not-object",
+        "nan",
+        "deep",
+        "oversize",
+        "not-a-string",
+        "too-many",
+        "empty",
+    ],
+)
+def test_invalid_tool_calls_are_rejected(calls: tuple[RawToolCall, ...]) -> None:
+    model = _model(ScriptStep(_tool_response(*calls)))
+    error = _error(model, _request(tools=(READ_STOCK,)))
+    assert error.code is ErrorCode.INVALID_RESPONSE
+    assert error.metadata is not None and error.metadata.usage_reconciled is True
+
+
+@pytest.mark.parametrize(
+    "structured",
+    [
+        '{"sku_id":"sku-01","risk_units":"30","summary_tr":"x"}',
+        '{"sku_id":"sku-01","risk_units":true,"summary_tr":"x"}',
+        '{"sku_id":"sku-01","risk_units":30.0,"summary_tr":"x"}',
+        '{"sku_id":"sku-01","risk_units":-1,"summary_tr":"x"}',
+        '{"sku_id":"sku-01","risk_units":30,"summary_tr":"x","extra":1}',
+        '{"sku_id":"sku-01","risk_units":Infinity,"summary_tr":"x"}',
+        "not json",
+    ],
+)
+def test_invalid_structured_output_is_rejected(structured: str) -> None:
+    model = _model(ScriptStep(_text(text=None, structured_json=structured)))
+    assert _error(model, _request(output=SUMMARY)).code is ErrorCode.INVALID_RESPONSE
+
+
+@pytest.mark.parametrize(
+    ("raw", "request_kw", "code"),
+    [
+        (_text(text=""), {}, ErrorCode.INVALID_RESPONSE),
+        (_text(text=None), {}, ErrorCode.INVALID_RESPONSE),
+        (_text(finish_reason="done"), {}, ErrorCode.INVALID_RESPONSE),
+        (_text(finish_reason=FinishReason.ERROR), {}, ErrorCode.PROVIDER_FAILURE),
+        (_text(finish_reason="length"), {}, ErrorCode.TRUNCATED),
+        (_text(finish_reason="refusal", text="I cannot help."), {}, ErrorCode.REFUSED),
+        (
+            _text(
+                finish_reason="refusal",
+                tool_calls=(RawToolCall("c", "read_stock", GOOD_ARGS),),
+            ),
+            {"tools": (READ_STOCK,)},
+            ErrorCode.INVALID_RESPONSE,
+        ),
+        (
+            _text(
+                finish_reason="length",
+                tool_calls=(RawToolCall("c", "read_stock", GOOD_ARGS),),
+            ),
+            {"tools": (READ_STOCK,)},
+            ErrorCode.INVALID_RESPONSE,
+        ),
+        (
+            _text(tool_calls=(RawToolCall("c", "read_stock", GOOD_ARGS),)),
+            {"tools": (READ_STOCK,)},
+            ErrorCode.INVALID_RESPONSE,
+        ),
+        (
+            _text(
+                finish_reason="tool_calls",
+                tool_calls=(RawToolCall("c", "read_stock", GOOD_ARGS),),
+            ),
+            {},
+            ErrorCode.INVALID_RESPONSE,
+        ),
+        (_text(structured_json='{"sku_id":"sku-01"}'), {}, ErrorCode.INVALID_RESPONSE),
+        (_text(), {"output": SUMMARY}, ErrorCode.INVALID_RESPONSE),
+        (_text(text="x" * 70_000), {}, ErrorCode.INVALID_RESPONSE),
+        ("not a response", {}, ErrorCode.INVALID_RESPONSE),
+    ],
+    ids=[
+        "empty-text",
+        "no-content",
+        "unknown-finish",
+        "provider-error",
+        "truncated",
+        "refusal",
+        "refusal-with-tools",
+        "length-with-tools",
+        "stop-with-tools",
+        "tools-not-offered",
+        "structured-not-requested",
+        "text-instead-of-structured",
+        "oversize-text",
+        "wrong-type",
+    ],
+)
+def test_incompatible_results_are_normalized(
+    raw: Any, request_kw: dict[str, Any], code: ErrorCode
+) -> None:
+    model = _model(ScriptStep(raw))
+    assert _error(model, _request(**request_kw)).code is code
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"input_tokens": -1},
+        {"input_tokens": True},
+        {"input_tokens": 1.5},
+        {"input_tokens": 40, "output_tokens": None},
+        {"output_tokens": 10**12},
+        {"provider_request_id": "bad\nid"},
+        {"provider_request_id": "p" * 129},
+        {"returned_model": ""},
+        {"returned_model": 7},
+    ],
+    ids=lambda o: ",".join(f"{k}={v!r}"[:24] for k, v in o.items()),
+)
+def test_invalid_metadata_is_rejected(overrides: dict[str, Any]) -> None:
+    model = _model(ScriptStep(_text(**overrides)))
+    assert _error(model, _request()).code is ErrorCode.INVALID_RESPONSE
+
+
+# --- budget --------------------------------------------------------------------
+
+
+def test_reservation_is_synthetic_and_bounded() -> None:
+    small = estimate_reservation(_request())
+    large = estimate_reservation(_request(messages=(Message(Role.USER, "x" * 4000),)))
+    assert type(small) is int and small > 256
+    assert large > small
+
+
+def test_insufficient_budget_is_denied_before_dispatch() -> None:
+    model = _model(ScriptStep(_text()))
+    request = _request(token_budget=estimate_reservation(_request()) - 1)
+    error = _error(model, request)
+    assert error.code is ErrorCode.BUDGET_DENIED
+    assert model.calls == 0
+
+
+def test_reported_usage_over_budget_is_an_overrun() -> None:
+    request = _request(token_budget=estimate_reservation(_request()))
+    model = _model(ScriptStep(_text(input_tokens=5000, output_tokens=12)))
+    error = _error(model, request)
+    assert error.code is ErrorCode.BUDGET_EXCEEDED
+    assert error.metadata is not None
+    assert error.metadata.usage == Usage(input_tokens=5000, output_tokens=12)
+    assert model.calls == 1  # no retry
+
+
+def test_output_above_the_requested_limit_is_an_overrun() -> None:
+    model = _model(ScriptStep(_text(output_tokens=257)))
+    assert _error(model, _request()).code is ErrorCode.BUDGET_EXCEEDED
+
+
+def test_unknown_usage_stays_unknown() -> None:
+    model = _model(ScriptStep(_text(input_tokens=None, output_tokens=None)))
+    result = _call(model, _request())
+    assert result.metadata.usage is None
+    assert result.metadata.usage_reconciled is False
+    assert result.metadata.reserved_tokens > 0
+
+
+def test_zero_usage_is_known_not_unknown() -> None:
+    model = _model(ScriptStep(_text(input_tokens=0, output_tokens=0)))
+    meta = _call(model, _request()).metadata
+    assert meta.usage == Usage(0, 0) and meta.usage_reconciled is True
+
+
+# --- deadline and cancellation -------------------------------------------------
+
+
+def test_deadline_during_the_adapter_call_is_a_timeout() -> None:
+    async def scenario() -> tuple[ModelError, int]:
+        never = asyncio.Event()
+        model = _model(ScriptStep(_text(), release=never))
+        with pytest.raises(ModelError) as caught:
+            await call_model(model, _request(deadline_seconds=0.05))
+        return caught.value, len(asyncio.all_tasks())
+
+    error, tasks = asyncio.run(scenario())
+    assert error.code is ErrorCode.TIMEOUT and error.retryable is True
+    assert tasks == 1  # only the test task: nothing leaked
+
+
+def test_adapter_raised_timeout_is_a_provider_timeout() -> None:
+    model = _model(ScriptStep(TimeoutError("upstream " + CANARY)))
+    error = _error(model, _request())
+    assert error.code is ErrorCode.PROVIDER_TIMEOUT
+    assert CANARY not in repr(error) and CANARY not in str(error)
+
+
+def test_external_cancellation_propagates() -> None:
+    async def scenario() -> bool:
+        never = asyncio.Event()
+        model = _model(ScriptStep(_text(), release=never))
+        task = asyncio.create_task(call_model(model, _request()))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return task.cancelled()
+
+    assert asyncio.run(scenario()) is True
+
+
+def test_late_response_after_the_deadline_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as time_module
+
+    class SlowSync:
+        """Adapter that blocks the loop past the deadline, then returns."""
+
+        capabilities = _caps()
+        calls = 0
+
+        async def generate(self, request: ModelRequest) -> RawModelResponse:
+            self.calls += 1
+            time_module.sleep(0.15)
+            return _text()
+
+    assert _error(SlowSync(), _request(deadline_seconds=0.1)).code is ErrorCode.TIMEOUT
+
+
+# --- adapter failures and redaction --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("failure", "code", "retryable"),
+    [
+        (ModelAdapterError(ErrorCode.RATE_LIMITED), ErrorCode.RATE_LIMITED, True),
+        (ModelAdapterError(ErrorCode.TRANSIENT), ErrorCode.TRANSIENT, True),
+        (RuntimeError("boom " + CANARY), ErrorCode.PROVIDER_FAILURE, False),
+        (ValueError(CANARY), ErrorCode.PROVIDER_FAILURE, False),
+    ],
+)
+def test_adapter_failures_are_normalized_and_redacted(
+    failure: BaseException, code: ErrorCode, retryable: bool
+) -> None:
+    model = _model(ScriptStep(failure))
+    request = _request(
+        messages=(Message(Role.USER, f"secret {CANARY}"),),
+    )
+    error = _error(model, request)
+    assert (error.code, error.retryable) == (code, retryable)
+    assert error.__cause__ is None and error.__suppress_context__
+    for text in (
+        str(error),
+        repr(error),
+        repr(error.metadata),
+        *getattr(error, "__notes__", []),
+    ):
+        assert CANARY not in text
+    assert model.calls == 1  # no automatic retry
+
+
+def test_invalid_response_errors_do_not_echo_content() -> None:
+    model = _model(ScriptStep(_text(text=None, structured_json=f'{{"x":"{CANARY}"}}')))
+    error = _error(model, _request(output=SUMMARY))
+    assert CANARY not in str(error) and CANARY not in repr(error)
+
+
+# --- scripted adapter ----------------------------------------------------------
+
+
+def test_script_runs_in_order_then_fails_closed_when_exhausted() -> None:
+    model = _model(ScriptStep(_text("bir")), ScriptStep(_text("two")))
+    assert _call(model, _request()).text == "bir"
+    assert _call(model, _request(request_id="req-0002")).text == "two"
+    assert (
+        _error(model, _request(request_id="req-0003")).code
+        is ErrorCode.SCRIPT_EXHAUSTED
+    )
+    assert model.remaining == 0
+
+
+def test_script_mismatch_fails_closed() -> None:
+    model = _model(ScriptStep(_text(), expect_mode=RequestMode.STRUCTURED))
+    assert _error(model, _request()).code is ErrorCode.SCRIPT_MISMATCH
+    other = _model(ScriptStep(_text(), expect_request_id="req-9999"))
+    assert _error(other, _request()).code is ErrorCode.SCRIPT_MISMATCH
+
+
+def test_script_instances_are_independent() -> None:
+    first = _model(ScriptStep(_text("a")))
+    second = _model(ScriptStep(_text("b")))
+    assert _call(first, _request()).text == "a"
+    assert _call(second, _request()).text == "b"
+
+
+def test_concurrent_use_of_one_script_is_rejected() -> None:
+    async def scenario() -> list[Any]:
+        gate = asyncio.Event()
+        model = _model(ScriptStep(_text("a"), release=gate), ScriptStep(_text("b")))
+        first = asyncio.create_task(call_model(model, _request()))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(call_model(model, _request(request_id="req-0002")))
+        await asyncio.sleep(0)
+        gate.set()
+        return await asyncio.gather(first, second, return_exceptions=True)
+
+    first, second = asyncio.run(scenario())
+    assert isinstance(first, TextResult)
+    assert isinstance(second, ModelError) and second.code is ErrorCode.SCRIPT_MISMATCH
+
+
+def test_steps_are_validated() -> None:
+    with pytest.raises(ModelError):
+        ScriptedModel(_caps(), [ScriptStep(_text())])  # list, not tuple
+    with pytest.raises(ModelError):
+        ScriptedModel(_caps(), (object(),))
+
+
+# --- offline guarantees ----------------------------------------------------------
+
+
+def test_no_network_or_provider_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("network access attempted")
+
+    async def scenario() -> object:
+        # Patched after the event loop exists, only around the model call.
+        monkeypatch.setattr(socket, "create_connection", refuse)
+        monkeypatch.setattr(socket.socket, "connect", refuse)
+        monkeypatch.setattr(socket, "getaddrinfo", refuse)
+        try:
+            return await call_model(_model(ScriptStep(_text())), _request())
+        finally:
+            monkeypatch.undo()
+
+    assert isinstance(asyncio.run(scenario()), TextResult)
+    import retailagent.models.contract as contract
+    import retailagent.models.gateway as gateway
+    import retailagent.models.scripted as scripted
+
+    banned = (
+        "openai",
+        "anthropic",
+        "httpx",
+        "requests",
+        "socket",
+        "langgraph",
+        "urllib",
+    )
+    for module in (contract, gateway, scripted):
+        source = open(module.__file__, encoding="utf-8").read()  # noqa: PTH123
+        for name in banned:
+            assert f"import {name}" not in source and f"from {name}" not in source
