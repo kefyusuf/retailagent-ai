@@ -1,5 +1,5 @@
 # Roadmap
-Status: Proposed. M1 closed (owner accepted; main CI run 47326386021 passed at 1f7427c). M2 in progress (M2-01 merged, M2-02 in review); M3 and later not started.
+Status: Proposed. M1 closed (owner accepted; main CI run 47326386021 passed at 1f7427c). M2 in progress (M2-01 and M2-02 merged, M2-03 in review); M3 and later not started.
 
 | ID | Deliverable | Depends | Estimate (h) | Exit gate |
 |---|---|---|---:|---|

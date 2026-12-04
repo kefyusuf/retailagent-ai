@@ -21,17 +21,39 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
 from dataclasses import dataclass, field, replace
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import URL, create_engine, text
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from retailagent.api.app import create_app
+from retailagent.domain.transfer_execution import (
+    ExecutionOutcomeUnknownError,
+    ExecutionRequest,
+    ExecutionRetryExhaustedError,
+    ExecutionScopeError,
+    IdempotencyConflictError,
+    InvalidExecutionRequestError,
+    StaleProposalError,
+    StorageBoundError,
+    TransferExecutionError,
+    TransferReceipt,
+    payload_digest,
+)
+from retailagent.domain.transfer_planner import PlanningOutcome, TransferProposal
 from retailagent.infrastructure.db import DATABASE_URL_ENV
+from retailagent.infrastructure.db import create_engine as create_async_engine_for
+from retailagent.infrastructure.db.erp_simulator import (
+    execute_transfer,
+    get_receipt,
+    plan_from_database,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COMPOSE_FILE = REPO_ROOT / "compose.yaml"
@@ -39,6 +61,7 @@ PROJECT_PREFIX = "retailagent-it-"
 DB_USER = "retailagent_owner"
 DB_NAME = "retailagent"
 LOOPBACK = "127.0.0.1"
+HEAD_REVISION = "0002_erp_simulator"
 
 Runner = Callable[[list[str], Mapping[str, str] | None], str]
 
@@ -670,8 +693,8 @@ def test_fresh_migration_is_repeatable_and_tracked(migrated: OwnedTarget) -> Non
     assert repeat.returncode == 0, repeat.stderr
     current = migrate(_docker, migrated, "current")
     assert current.returncode == 0
-    assert "0001_baseline (head)" in current.stdout
-    assert _revision(migrated) == ["0001_baseline"]
+    assert f"{HEAD_REVISION} (head)" in current.stdout
+    assert _revision(migrated) == [HEAD_REVISION]
 
 
 @pytest.mark.integration
@@ -719,4 +742,793 @@ def test_outage_and_recovery_without_restart(migrated: OwnedTarget) -> None:
             time.sleep(0.5)
 
     # Data in the test volume survives the stop/start.
+    assert _revision(migrated) == [HEAD_REVISION]
+
+
+# --- M2-03 simulated ERP on real PostgreSQL (integration marker) -------------
+#
+# Every test reseeds the same disposable, verified-owned database in one
+# SERIALIZABLE transaction. Concurrency tests use separate connections from a
+# fresh async engine per task and asyncio events as barriers; committed state
+# is always read back through a separate synchronous connection.
+
+ERP_TABLES = (
+    "erp_transfer_receipt_line, erp_transfer_receipt, erp_route, erp_current_policy, "
+    "erp_policy_region_pair, erp_transfer_policy, erp_daily_sales, erp_inventory, "
+    "erp_location"
+)
+ERP_AS_OF = date(2026, 3, 15)
+ERP_T0 = datetime(2026, 3, 15, 6, 0, tzinfo=UTC)
+ERP_T1 = ERP_T0 + timedelta(hours=1)
+ERP_SKU = "sku-001"
+ISSUER = "https://issuer.test.invalid/"
+FULL_SCOPE = frozenset({"store-r", "store-a", "store-b"})
+
+
+def _run[T](coro: Coroutine[Any, Any, T]) -> T:
+    if sys.platform == "win32":
+        return asyncio.run(coro, loop_factory=asyncio.SelectorEventLoop)
+    return asyncio.run(coro)
+
+
+def _sync_engine(target: OwnedTarget) -> Any:
+    return create_engine(target.url, isolation_level="SERIALIZABLE")
+
+
+def _seed(target: OwnedTarget, **overrides: Any) -> None:
+    """Golden fixture: receiver risk 30; donor A surplus 20 (cost 100), donor B
+    surplus 30 (cost 150); policy v3 coverage 8 days; all TRY."""
+    routes = overrides.get(
+        "routes",
+        [
+            ("store-a", 1000, 100, 2),
+            ("store-b", 1000, 150, 2),
+            ("store-c", 1000, 50, 2),
+        ],
+    )
+    inventory = overrides.get(
+        "inventory",
+        {
+            "store-r": (40, 0, 1),
+            "store-a": (100, 0, 11),
+            "store-b": (90, 0, 12),
+            "store-c": (500, 0, 13),
+        },
+    )
+    totals = {"store-r": 140, "store-a": 140, "store-b": 105, "store-c": 0}
+    window = [ERP_AS_OF - timedelta(days=d) for d in range(14, 0, -1)]
+    engine = _sync_engine(target)
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(f"TRUNCATE {ERP_TABLES} RESTART IDENTITY"))
+            conn.execute(
+                text("INSERT INTO erp_location VALUES (:l, :r)"),
+                [
+                    {"l": "store-r", "r": "marmara"},
+                    {"l": "store-a", "r": "marmara"},
+                    {"l": "store-b", "r": "marmara"},
+                    {"l": "store-c", "r": "ege"},
+                ],
+            )
+            conn.execute(
+                text("INSERT INTO erp_inventory VALUES (:l, :s, :o, :r, :v, :t)"),
+                [
+                    {"l": loc, "s": ERP_SKU, "o": o, "r": r, "v": v, "t": ERP_T0}
+                    for loc, (o, r, v) in inventory.items()
+                ],
+            )
+            rows = []
+            for loc, total in totals.items():
+                base, extra = divmod(total, 14)
+                for i, day in enumerate(window):
+                    rows.append(
+                        {
+                            "l": loc,
+                            "s": ERP_SKU,
+                            "d": day,
+                            "u": base + (1 if i < extra else 0),
+                        }
+                    )
+            conn.execute(
+                text("INSERT INTO erp_daily_sales VALUES (:l, :s, :d, :u)"), rows
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO erp_transfer_policy VALUES ('synthetic-transfer', 3, 0, 8, 'TRY')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO erp_current_policy (policy_id, version) "
+                    "VALUES ('synthetic-transfer', 3)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO erp_route VALUES (:d, 'store-r', :s, :c, :u, 'TRY', :lead)"
+                ),
+                [
+                    {"d": d, "s": ERP_SKU, "c": c, "u": u, "lead": lead}
+                    for d, c, u, lead in routes
+                ],
+            )
+    finally:
+        engine.dispose()
+
+
+def _sql(target: OwnedTarget, statement: str, **params: Any) -> list[Any]:
+    engine = _sync_engine(target)
+    try:
+        with engine.begin() as conn:
+            result = conn.execute(text(statement), params)
+            return list(result) if result.returns_rows else []
+    finally:
+        engine.dispose()
+
+
+def _state(target: OwnedTarget) -> dict[str, Any]:
+    """Committed state through an independent connection."""
+    inventory = {
+        row[0]: (row[1], row[2], row[3])
+        for row in _sql(
+            target,
+            "SELECT location_id, on_hand, reserved, version "
+            "FROM erp_inventory ORDER BY location_id",
+        )
+    }
+    capacity = {
+        row[0]: row[1]
+        for row in _sql(
+            target,
+            "SELECT donor_location_id, capacity_remaining_units "
+            "FROM erp_route ORDER BY donor_location_id",
+        )
+    }
+    receipts = _sql(target, "SELECT count(*) FROM erp_transfer_receipt")[0][0]
+    in_transit = _sql(
+        target, "SELECT coalesce(sum(quantity), 0) FROM erp_transfer_receipt_line"
+    )[0][0]
+    on_hand = sum(v[0] for v in inventory.values())
+    return {
+        "inventory": inventory,
+        "capacity": capacity,
+        "receipts": receipts,
+        "in_transit": in_transit,
+        "conserved": on_hand + in_transit,
+    }
+
+
+def _engine(target: OwnedTarget) -> Any:
+    return create_async_engine_for(target.url)
+
+
+async def _plan(
+    target: OwnedTarget, scope: frozenset[str] = FULL_SCOPE
+) -> TransferProposal:
+    engine = _engine(target)
+    try:
+        return await plan_from_database(
+            engine,
+            receiver_location_id="store-r",
+            sku_id=ERP_SKU,
+            as_of_business_date=ERP_AS_OF,
+            authorized_location_ids=scope,
+        )
+    finally:
+        await engine.dispose()
+
+
+def _request(
+    proposal: TransferProposal,
+    key: str = "transfer-0001",
+    *,
+    subject: str = "planner-service",
+    scope: frozenset[str] = FULL_SCOPE,
+) -> ExecutionRequest:
+    return ExecutionRequest(
+        actor_issuer=ISSUER,
+        actor_subject=subject,
+        action_key=key,
+        authorized_location_ids=scope,
+        proposal=proposal,
+        observed_at=ERP_T1,
+    )
+
+
+async def _execute(
+    target: OwnedTarget, request: ExecutionRequest, **kw: Any
+) -> TransferReceipt:
+    engine = _engine(target)
+    try:
+        return await execute_transfer(engine, request, **kw)
+    finally:
+        await engine.dispose()
+
+
+async def _lookup(
+    target: OwnedTarget,
+    key: str,
+    subject: str = "planner-service",
+    scope: frozenset[str] = FULL_SCOPE,
+) -> TransferReceipt | None:
+    engine = _engine(target)
+    try:
+        return await get_receipt(
+            engine,
+            actor_issuer=ISSUER,
+            actor_subject=subject,
+            action_key=key,
+            authorized_location_ids=scope,
+        )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.integration
+def test_erp_downgrade_and_upgrade_are_reversible(migrated: OwnedTarget) -> None:
+    down = migrate(_docker, migrated, "downgrade", "0001_baseline")
+    assert down.returncode == 0, down.stderr
     assert _revision(migrated) == ["0001_baseline"]
+    tables = _sql(
+        migrated, "SELECT count(*) FROM pg_tables WHERE tablename LIKE 'erp_%'"
+    )
+    assert tables[0][0] == 0
+    up = migrate(_docker, migrated, "upgrade", "head")
+    assert up.returncode == 0, up.stderr
+    again = migrate(_docker, migrated, "upgrade", "head")
+    assert again.returncode == 0, again.stderr
+    assert _revision(migrated) == [HEAD_REVISION]
+    tables = _sql(
+        migrated, "SELECT count(*) FROM pg_tables WHERE tablename LIKE 'erp_%'"
+    )
+    assert tables[0][0] == 9
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE erp_inventory SET reserved = on_hand + 1 WHERE location_id = 'store-a'",
+        "UPDATE erp_inventory SET on_hand = -1 WHERE location_id = 'store-c'",
+        "UPDATE erp_route SET capacity_remaining_units = -1 WHERE donor_location_id = 'store-a'",
+        "INSERT INTO erp_route VALUES ('store-r', 'store-r', 'sku-001', 1, 1, 'TRY', 1)",
+        "UPDATE erp_route SET currency = 'try'",
+        "INSERT INTO erp_location VALUES ('', 'x')",
+        "INSERT INTO erp_location VALUES (repeat('x', 65), 'x')",
+        "INSERT INTO erp_daily_sales VALUES ('store-a', 'sku-001', '2026-03-01', 1)",
+        "INSERT INTO erp_policy_region_pair VALUES ('synthetic-transfer', 3, 'ege', 'ege')",
+        "INSERT INTO erp_current_policy (policy_id, version) VALUES ('synthetic-transfer', 3)",
+        "INSERT INTO erp_inventory VALUES ('store-z', 'sku-001', 1, 0, 0, now())",
+    ],
+    ids=[
+        "reserved>on_hand",
+        "negative",
+        "capacity",
+        "self-route",
+        "currency",
+        "empty-id",
+        "long-id",
+        "duplicate-sales-day",
+        "same-region-pair",
+        "second-current-policy",
+        "unknown-location",
+    ],
+)
+def test_erp_constraints_reject_invalid_rows(
+    migrated: OwnedTarget, statement: str
+) -> None:
+    _seed(migrated)
+    with pytest.raises(IntegrityError):
+        _sql(migrated, statement)
+
+
+@pytest.mark.integration
+def test_erp_receipt_constraints(migrated: OwnedTarget) -> None:
+    _seed(migrated)
+    receipt = _run(_execute(migrated, _request(_run(_plan(migrated)))))
+    bad = [
+        "INSERT INTO erp_transfer_receipt_line VALUES (:r, 'store-c', 0, 0, 1, 0, 0)",
+        "INSERT INTO erp_transfer_receipt_line VALUES (:r, 'store-a', 0, 1, 1, 1, 0)",
+        "UPDATE erp_transfer_receipt SET payload_digest = 'XYZ' WHERE receipt_id = :r",
+        "UPDATE erp_transfer_receipt SET status = 'received' WHERE receipt_id = :r",
+        "INSERT INTO erp_transfer_receipt (actor_issuer, actor_subject, operation, action_key,"
+        " payload_version, payload_digest, receiver_location_id, sku_id, as_of_business_date,"
+        " policy_id, policy_version, receiver_snapshot_version, currency, total_units,"
+        " total_cost_minor, committed_at, status) SELECT actor_issuer, actor_subject,"
+        " operation, action_key, payload_version, payload_digest, receiver_location_id,"
+        " sku_id, as_of_business_date, policy_id, policy_version, receiver_snapshot_version,"
+        " currency, total_units, total_cost_minor, committed_at, status"
+        " FROM erp_transfer_receipt WHERE receipt_id = :r",
+    ]
+    for statement in bad:
+        with pytest.raises(IntegrityError):
+            _sql(migrated, statement, r=receipt.receipt_id)
+
+
+@pytest.mark.integration
+def test_erp_golden_execution_is_atomic_and_conserves_units(
+    migrated: OwnedTarget,
+) -> None:
+    _seed(migrated)
+    before = _state(migrated)
+    proposal = _run(_plan(migrated))
+    assert [(ln.donor_location_id, ln.quantity) for ln in proposal.lines] == [
+        ("store-a", 20),
+        ("store-b", 10),
+    ]
+    assert proposal.total_cost_minor == 3500
+    receipt = _run(_execute(migrated, _request(proposal)))
+    after = _state(migrated)
+    print(f"\n[it] erp before={before}\n[it] erp after={after}")
+    assert after["inventory"]["store-a"] == (80, 0, 12)
+    assert after["inventory"]["store-b"] == (80, 0, 13)
+    assert after["inventory"]["store-r"] == before["inventory"]["store-r"]
+    assert after["inventory"]["store-c"] == before["inventory"]["store-c"]
+    assert after["capacity"] == {"store-a": 980, "store-b": 990, "store-c": 1000}
+    assert (after["receipts"], after["in_transit"]) == (1, 30)
+    assert after["conserved"] == before["conserved"]
+    observed = _sql(
+        migrated,
+        "SELECT DISTINCT observed_at FROM erp_inventory "
+        "WHERE location_id IN ('store-a', 'store-b')",
+    )
+    assert [row[0] for row in observed] == [ERP_T1]
+    assert receipt.total_units == 30 and receipt.total_cost_minor == 3500
+    assert receipt.status == "in_transit" and receipt.committed_at == ERP_T1
+    assert receipt.payload_digest == payload_digest(proposal)
+    assert [
+        (ln.donor_location_id, ln.quantity, ln.donor_snapshot_version)
+        for ln in receipt.lines
+    ] == [("store-a", 20, 11), ("store-b", 10, 12)]
+    assert _run(_lookup(migrated, "transfer-0001")) == receipt
+
+
+@pytest.mark.integration
+def test_erp_partial_proposal_executes(migrated: OwnedTarget) -> None:
+    _seed(migrated, routes=[("store-a", 1000, 100, 2), ("store-b", 5, 150, 2)])
+    proposal = _run(_plan(migrated))
+    assert proposal.outcome is PlanningOutcome.PARTIAL_ALLOCATION
+    receipt = _run(_execute(migrated, _request(proposal)))
+    assert receipt.total_units == 25
+    assert _state(migrated)["capacity"]["store-b"] == 0
+
+
+@pytest.mark.integration
+def test_erp_non_actionable_plans_are_rejected(migrated: OwnedTarget) -> None:
+    _seed(
+        migrated,
+        inventory={
+            "store-r": (70, 0, 1),
+            "store-a": (100, 0, 11),
+            "store-b": (90, 0, 12),
+            "store-c": (1, 0, 1),
+        },
+    )
+    proposal = _run(_plan(migrated))
+    assert proposal.outcome is PlanningOutcome.NO_NEED
+    with pytest.raises(InvalidExecutionRequestError):
+        _run(_execute(migrated, _request(proposal)))
+    _sql(
+        migrated,
+        "DELETE FROM erp_daily_sales WHERE location_id = 'store-r' "
+        "AND business_date = '2026-03-01'",
+    )
+    assert _run(_plan(migrated)).outcome is PlanningOutcome.INSUFFICIENT_HISTORY
+    assert _state(migrated)["receipts"] == 0
+
+
+def _tamper_line(
+    proposal: TransferProposal, index: int, **changes: Any
+) -> TransferProposal:
+    lines = list(proposal.lines)
+    lines[index] = replace(lines[index], **changes)
+    return replace(proposal, lines=tuple(lines))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        # Consistent arithmetic, but not the authoritative plan.
+        lambda p: replace(
+            _tamper_line(
+                _tamper_line(p, 0, quantity=19, line_cost_minor=1900),
+                1,
+                quantity=11,
+                line_cost_minor=1650,
+            ),
+            total_cost_minor=3550,
+        ),
+        lambda p: _tamper_line(p, 0, donor_snapshot_version=10),
+        lambda p: replace(p, receiver_snapshot_version=0),
+        lambda p: replace(p, policy_version=2),
+        lambda p: _tamper_line(p, 0, lead_days=1),
+        lambda p: _tamper_line(p, 0, donor_floor_units=79, donor_transferable_units=21),
+        lambda p: _tamper_line(p, 0, route_capacity_units=999),
+        lambda p: replace(
+            _tamper_line(p, 0, unit_cost_minor=90, line_cost_minor=1800),
+            total_cost_minor=3300,
+        ),
+    ],
+    ids=[
+        "quantities",
+        "donor-version",
+        "receiver-version",
+        "policy-version",
+        "lead",
+        "floor",
+        "capacity",
+        "cost",
+    ],
+)
+def test_erp_altered_proposal_is_rejected_without_mutation(
+    migrated: OwnedTarget, tamper: Callable[[TransferProposal], TransferProposal]
+) -> None:
+    _seed(migrated)
+    before = _state(migrated)
+    with pytest.raises(StaleProposalError):
+        _run(_execute(migrated, _request(tamper(_run(_plan(migrated))))))
+    assert _state(migrated) == before
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE erp_inventory SET version = version + 1 WHERE location_id = 'store-a'",
+        "UPDATE erp_inventory SET on_hand = on_hand + 1, version = version + 1 "
+        "WHERE location_id = 'store-r'",
+        "UPDATE erp_daily_sales SET units = units + 1 WHERE location_id = 'store-b' "
+        "AND business_date = '2026-03-10'",
+        "UPDATE erp_route SET unit_cost_minor = 101 WHERE donor_location_id = 'store-a'",
+        "UPDATE erp_route SET capacity_remaining_units = 999 WHERE donor_location_id = 'store-a'",
+        "INSERT INTO erp_transfer_policy VALUES ('synthetic-transfer', 4, 0, 8, 'TRY'); "
+        "UPDATE erp_current_policy SET version = 4",
+        "UPDATE erp_location SET region = 'ege' WHERE location_id = 'store-b'",
+    ],
+    ids=[
+        "donor-version",
+        "receiver",
+        "sales",
+        "route-cost",
+        "route-capacity",
+        "policy",
+        "region",
+    ],
+)
+def test_erp_stale_proposal_is_rejected_without_mutation(
+    migrated: OwnedTarget, change: str
+) -> None:
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    _sql(migrated, change)
+    before = _state(migrated)
+    with pytest.raises(StaleProposalError):
+        _run(_execute(migrated, _request(proposal)))
+    assert _state(migrated) == before
+
+
+@pytest.mark.integration
+def test_erp_scope_is_enforced_before_reading(migrated: OwnedTarget) -> None:
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    for scope in (frozenset({"store-a", "store-b"}), frozenset({"store-r", "store-a"})):
+        with pytest.raises(ExecutionScopeError):
+            _run(_execute(migrated, _request(proposal, scope=scope)))
+    assert _state(migrated)["receipts"] == 0
+    # A wider scope that does not change the authoritative plan is accepted.
+    receipt = _run(
+        _execute(migrated, _request(proposal, scope=FULL_SCOPE | {"store-c"}))
+    )
+    assert receipt.total_units == proposal.total_units
+
+
+@pytest.mark.integration
+def test_erp_cross_region_donor_needs_explicit_policy(migrated: OwnedTarget) -> None:
+    _seed(migrated)
+    wide = FULL_SCOPE | {"store-c"}
+    denied = _run(_plan(migrated, wide))
+    assert "store-c" not in [ln.donor_location_id for ln in denied.lines]
+    _sql(
+        migrated,
+        "INSERT INTO erp_policy_region_pair VALUES "
+        "('synthetic-transfer', 3, 'ege', 'marmara')",
+    )
+    allowed = _run(_plan(migrated, wide))
+    assert [(ln.donor_location_id, ln.quantity) for ln in allowed.lines] == [
+        ("store-c", 30)
+    ]
+    receipt = _run(_execute(migrated, _request(allowed, scope=wide)))
+    assert receipt.lines[0].donor_location_id == "store-c"
+
+
+@pytest.mark.integration
+def test_erp_outstanding_inbound_limits_a_second_proposal(
+    migrated: OwnedTarget,
+) -> None:
+    _seed(migrated)
+    _run(_execute(migrated, _request(_run(_plan(migrated)))))
+    replan = _run(_plan(migrated))  # gross planner: still risk 30, B has 20 left
+    assert replan.initial_risk_units == 30 and replan.total_units == 20
+    before = _state(migrated)
+    with pytest.raises(StaleProposalError):
+        _run(_execute(migrated, _request(replan, "transfer-0002")))
+    assert _state(migrated) == before
+
+
+@pytest.mark.integration
+def test_erp_storage_bounds_reject_overflow_without_mutation(
+    migrated: OwnedTarget,
+) -> None:
+    _seed(migrated, routes=[("store-a", 1000, 2**62, 2)])
+    proposal = _run(_plan(migrated, frozenset({"store-r", "store-a"})))
+    assert proposal.total_cost_minor > 2**63 - 1  # exact in Python, too big to store
+    with pytest.raises(InvalidExecutionRequestError):
+        _run(
+            _execute(
+                migrated, _request(proposal, scope=frozenset({"store-r", "store-a"}))
+            )
+        )
+    _seed(
+        migrated,
+        inventory={
+            "store-r": (40, 0, 1),
+            "store-a": (100, 0, 2**63 - 1),
+            "store-b": (90, 0, 12),
+            "store-c": (1, 0, 1),
+        },
+    )
+    before = _state(migrated)
+    with pytest.raises(StorageBoundError):
+        _run(_execute(migrated, _request(_run(_plan(migrated)))))
+    assert _state(migrated) == before
+
+
+@pytest.mark.integration
+def test_erp_idempotent_replay_and_conflicts(migrated: OwnedTarget) -> None:
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    first = _run(_execute(migrated, _request(proposal)))
+    after_first = _state(migrated)
+    # Replay after commit succeeds even though donor versions moved on.
+    assert _run(_execute(migrated, _request(proposal))) == first
+    assert _state(migrated) == after_first
+    changed = _tamper_line(proposal, 0, donor_snapshot_version=99)
+    with pytest.raises(IdempotencyConflictError):
+        _run(_execute(migrated, _request(changed)))
+    # Same key, another actor: independent namespace; the stale plan cannot apply.
+    with pytest.raises(StaleProposalError):
+        _run(_execute(migrated, _request(proposal, subject="other-service")))
+    assert _run(_lookup(migrated, "transfer-0001", subject="other-service")) is None
+    # Lookup is scoped: a caller without every involved location sees nothing.
+    assert (
+        _run(
+            _lookup(migrated, "transfer-0001", scope=frozenset({"store-r", "store-a"}))
+        )
+        is None
+    )
+    assert _state(migrated) == after_first
+
+
+@pytest.mark.integration
+def test_erp_failure_mid_transaction_rolls_everything_back(
+    migrated: OwnedTarget,
+) -> None:
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    before = _state(migrated)
+
+    async def fail(stage: str, attempt: int, conn: Any) -> None:
+        if stage == "after_first_donor_update":
+            raise RuntimeError("injected failure")
+
+    with pytest.raises(RuntimeError, match="injected"):
+        _run(_execute(migrated, _request(proposal), hook=fail))
+    assert _state(migrated) == before
+    assert _run(_lookup(migrated, "transfer-0001")) is None
+    assert _run(_execute(migrated, _request(proposal))).total_units == 30
+
+
+@pytest.mark.integration
+def test_erp_lost_response_is_recovered_by_lookup_and_replay(
+    migrated: OwnedTarget,
+) -> None:
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    _run(_execute(migrated, _request(proposal)))  # response "lost"
+    after = _state(migrated)
+    found = _run(_lookup(migrated, "transfer-0001"))  # fresh engine
+    assert found is not None
+    assert _run(_execute(migrated, _request(proposal))) == found
+    assert _state(migrated) == after
+
+
+@pytest.mark.integration
+def test_erp_connection_loss_during_commit_is_unknown_outcome(
+    migrated: OwnedTarget,
+) -> None:
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    before = _state(migrated)
+
+    async def kill(stage: str, attempt: int, conn: Any) -> None:
+        if stage == "before_commit":
+            pid = (await conn.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+            _sql(migrated, "SELECT pg_terminate_backend(:pid)", pid=pid)
+
+    with pytest.raises(ExecutionOutcomeUnknownError):
+        _run(_execute(migrated, _request(proposal), hook=kill))
+    # Here the server rolled back; lookup decides, then an explicit retry applies.
+    assert _run(_lookup(migrated, "transfer-0001")) is None
+    assert _state(migrated) == before
+    assert _run(_execute(migrated, _request(proposal))).total_units == 30
+
+
+def _serialization_error(sqlstate: str) -> DBAPIError:
+    class FakeDriverError(Exception):
+        pass
+
+    orig = FakeDriverError("synthetic")
+    orig.sqlstate = sqlstate  # type: ignore[attr-defined]
+    return DBAPIError("synthetic", None, orig)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("sqlstate", ["40001", "40P01"])
+def test_erp_retries_serialization_failures_boundedly(
+    migrated: OwnedTarget, sqlstate: str
+) -> None:
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    stages: list[tuple[str, int]] = []
+
+    async def once(stage: str, attempt: int, conn: Any) -> None:
+        stages.append((stage, attempt))
+        if stage == "after_first_donor_update" and attempt == 1:
+            raise _serialization_error(sqlstate)
+
+    receipt = _run(_execute(migrated, _request(proposal), hook=once))
+    assert (f"retry:{sqlstate}", 1) in stages
+    assert receipt.total_units == 30
+    assert _state(migrated)["receipts"] == 1
+
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    before = _state(migrated)
+    attempts: list[int] = []
+
+    async def always(stage: str, attempt: int, conn: Any) -> None:
+        if stage == "after_first_donor_update":
+            attempts.append(attempt)
+            raise _serialization_error(sqlstate)
+
+    with pytest.raises(ExecutionRetryExhaustedError):
+        _run(_execute(migrated, _request(proposal), hook=always, max_attempts=3))
+    assert attempts == [1, 2, 3]
+    assert _state(migrated) == before
+
+
+async def _race(
+    target: OwnedTarget, first: ExecutionRequest, second: ExecutionRequest
+) -> tuple[list[object], list[tuple[str, str, int]]]:
+    """Run two executions on separate engines with overlapping transactions:
+    the first pauses before COMMIT until the second has finished its reads."""
+    first_waiting, second_read = asyncio.Event(), asyncio.Event()
+    trace: list[tuple[str, str, int]] = []
+
+    def hook_for(name: str) -> Callable[[str, int, Any], Awaitable[None]]:
+        async def hook(stage: str, attempt: int, conn: Any) -> None:
+            trace.append((name, stage, attempt))
+            if name == "first" and stage == "before_commit" and attempt == 1:
+                first_waiting.set()
+                await asyncio.wait_for(second_read.wait(), timeout=20)
+            if name == "second" and stage == "after_validation" and attempt == 1:
+                second_read.set()
+
+        return hook
+
+    async def run(name: str, request: ExecutionRequest) -> object:
+        if name == "second":
+            await asyncio.wait_for(first_waiting.wait(), timeout=20)
+        engine = _engine(target)
+        try:
+            return await execute_transfer(engine, request, hook=hook_for(name))
+        except TransferExecutionError as exc:
+            return exc
+        finally:
+            await engine.dispose()
+
+    results = await asyncio.wait_for(
+        asyncio.gather(run("first", first), run("second", second)), timeout=60
+    )
+    return list(results), trace
+
+
+def _overlapped(trace: list[tuple[str, str, int]]) -> bool:
+    order = [(n, s, a) for n, s, a in trace]
+    second_read = order.index(("second", "after_validation", 1))
+    first_commit_wait = order.index(("first", "before_commit", 1))
+    return first_commit_wait < second_read
+
+
+@pytest.mark.integration
+def test_erp_concurrent_same_key_same_payload_commits_once(
+    migrated: OwnedTarget,
+) -> None:
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    results, trace = _run(_race(migrated, _request(proposal), _request(proposal)))
+    print(f"\n[it] race same-key trace={trace}")
+    assert _overlapped(trace)
+    assert all(isinstance(r, TransferReceipt) for r in results)
+    assert results[0] == results[1]
+    assert any(s.startswith("retry:") for n, s, a in trace if n == "second")
+    assert _state(migrated)["receipts"] == 1 and _state(migrated)["in_transit"] == 30
+
+
+@pytest.mark.integration
+def test_erp_concurrent_same_key_different_payload_conflicts(
+    migrated: OwnedTarget,
+) -> None:
+    _seed(migrated)
+    full = _run(_plan(migrated))
+    narrow_scope = frozenset({"store-r", "store-a"})
+    partial = _run(_plan(migrated, narrow_scope))
+    results, trace = _run(
+        _race(migrated, _request(full), _request(partial, scope=narrow_scope))
+    )
+    assert _overlapped(trace)
+    assert isinstance(results[0], TransferReceipt)
+    assert isinstance(results[1], IdempotencyConflictError)
+    assert _state(migrated)["receipts"] == 1
+
+
+@pytest.mark.integration
+def test_erp_competing_keys_on_the_same_donor_and_route(migrated: OwnedTarget) -> None:
+    _seed(migrated)
+    full = _run(_plan(migrated))
+    narrow_scope = frozenset({"store-r", "store-a"})
+    partial = _run(_plan(migrated, narrow_scope))
+    before = _state(migrated)
+    results, trace = _run(
+        _race(
+            migrated,
+            _request(full, "k-1"),
+            _request(partial, "k-2", scope=narrow_scope),
+        )
+    )
+    print(f"\n[it] race same-donor trace={trace}")
+    assert _overlapped(trace)
+    assert isinstance(results[0], TransferReceipt)
+    assert isinstance(results[1], StaleProposalError)
+    after = _state(migrated)
+    assert (after["receipts"], after["in_transit"]) == (1, 30)
+    assert after["conserved"] == before["conserved"]
+    assert after["capacity"]["store-a"] == 980
+
+
+@pytest.mark.integration
+def test_erp_competing_keys_same_receiver_different_donors(
+    migrated: OwnedTarget,
+) -> None:
+    _seed(migrated)
+    scope_a, scope_b = (
+        frozenset({"store-r", "store-a"}),
+        frozenset({"store-r", "store-b"}),
+    )
+    only_a, only_b = _run(_plan(migrated, scope_a)), _run(_plan(migrated, scope_b))
+    assert (only_a.total_units, only_b.total_units) == (20, 30)
+    results, trace = _run(
+        _race(
+            migrated,
+            _request(only_a, "k-a", scope=scope_a),
+            _request(only_b, "k-b", scope=scope_b),
+        )
+    )
+    print(f"\n[it] race same-receiver trace={trace}")
+    assert _overlapped(trace)
+    assert sum(isinstance(r, TransferReceipt) for r in results) == 1
+    assert sum(isinstance(r, StaleProposalError) for r in results) == 1
+    after = _state(migrated)
+    assert after["receipts"] == 1
+    assert after["in_transit"] in (20, 30)  # never 50: no overfill of the receiver
