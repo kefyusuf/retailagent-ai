@@ -98,23 +98,47 @@ def _db_container_ids(run: Runner, target: OwnedTarget) -> list[str]:
 
 
 def provision(run: Runner, project: str, port: int, password: str) -> OwnedTarget:
-    """Create and verify a fresh disposable database. Raises before mutating."""
+    """Create and verify a fresh disposable database.
+
+    Preflight failures raise before any mutation. Once ``up`` has been issued,
+    any failure removes only this run's Compose project (containers and
+    network, never the volume) and re-raises the original error.
+    """
     if not project.startswith(PROJECT_PREFIX) or len(project) <= len(PROJECT_PREFIX):
         raise UnsafeTargetError("project name is not a disposable test project")
     for kind in ("ps -a", "volume ls", "network ls"):
         listed = run(["docker", *kind.split(), "-q", *_label_filter(project)], None)
         if listed.strip():
             raise UnsafeTargetError(f"project already has resources ({kind})")
-    run(_compose(project, "up", "-d", "--wait", "db"), _compose_env(port, password))
-    created = OwnedTarget(project=project, port=port, password=password)
-    ids = _db_container_ids(run, created)
-    if len(ids) != 1:
-        raise UnsafeTargetError("expected exactly one db container after creation")
-    target = OwnedTarget(
-        project=project, port=port, password=password, container_id=ids[0]
-    )
-    verify_running(run, target)
+    env = _compose_env(port, password)
+    try:
+        run(_compose(project, "up", "-d", "--wait", "db"), env)
+        created = OwnedTarget(project=project, port=port, password=password)
+        ids = _db_container_ids(run, created)
+        if len(ids) != 1:
+            raise UnsafeTargetError("expected exactly one db container after creation")
+        target = OwnedTarget(
+            project=project, port=port, password=password, container_id=ids[0]
+        )
+        verify_running(run, target)
+    except Exception as error:
+        _cleanup_failed_provision(run, project, env, error)
+        raise
     return target
+
+
+def _cleanup_failed_provision(
+    run: Runner, project: str, env: Mapping[str, str], error: Exception
+) -> None:
+    """Best-effort ``compose down`` for this project only; never masks ``error``."""
+    try:
+        run(_compose(project, "down"), env)
+    except Exception as cleanup_error:
+        error.add_note(
+            f"cleanup failed, resources retained for project {project}: "
+            f"{type(cleanup_error).__name__}"
+        )
+    error.add_note(f"volume {project}_db_data kept")
 
 
 def verify_identity(run: Runner, target: OwnedTarget) -> None:
@@ -287,6 +311,66 @@ def test_provision_rejects_preexisting_resources_before_mutation(
     with pytest.raises(UnsafeTargetError):
         provision(run, PROJECT, PORT, "pw")
     assert not run.mutated()
+
+
+class FailingRunner(RecordingRunner):
+    """RecordingRunner that raises for commands containing a given substring."""
+
+    def __init__(
+        self, responses: Mapping[str, str], failures: Mapping[str, Exception]
+    ) -> None:
+        super().__init__(responses)
+        self.failures = dict(failures)
+
+    def __call__(self, cmd: list[str], env: Mapping[str, str] | None) -> str:
+        joined = " ".join(cmd)
+        for key, error in self.failures.items():
+            if key in joined:
+                self.calls.append(cmd)
+                raise error
+        return super().__call__(cmd, env)
+
+
+def _compose_down() -> list[str]:
+    return _compose(PROJECT, "down")
+
+
+def test_failed_up_cleans_up_only_this_run_and_keeps_volume() -> None:
+    error = RuntimeError("compose up timed out")
+    run = FailingRunner(_docker_state(), {" up -d --wait db": error})
+    with pytest.raises(RuntimeError) as info:
+        provision(run, PROJECT, PORT, "pw")
+    assert info.value is error
+    assert run.calls[-1] == _compose_down()
+    assert not any("-v" in cmd or "--volumes" in cmd for cmd in run.calls)
+    assert not any("prune" in cmd for cmd in run.calls)
+    assert f"{PROJECT}_db_data" in "\n".join(getattr(error, "__notes__", []))
+
+
+@pytest.mark.parametrize(
+    "state",
+    [{"listed": ""}, {"listed": f"{CID}\n{OTHER_CID}"}, {"mapped": "0.0.0.0:1"}],
+    ids=["missing", "duplicated", "public-port"],
+)
+def test_failed_post_up_verification_cleans_up(state: dict[str, str]) -> None:
+    run = RecordingRunner(_docker_state(**state))
+    with pytest.raises(UnsafeTargetError):
+        provision(run, PROJECT, PORT, "pw")
+    assert run.calls[-1] == _compose_down()
+
+
+def test_cleanup_failure_does_not_mask_provisioning_error() -> None:
+    error = RuntimeError("compose up timed out")
+    run = FailingRunner(
+        _docker_state(),
+        {" up -d --wait db": error, f"-p {PROJECT} down": RuntimeError("daemon gone")},
+    )
+    with pytest.raises(RuntimeError) as info:
+        provision(run, PROJECT, PORT, "pw")
+    assert info.value is error
+    notes = "\n".join(getattr(error, "__notes__", []))
+    assert "cleanup failed" in notes
+    assert PROJECT in notes
 
 
 def test_provision_captures_full_container_id() -> None:
