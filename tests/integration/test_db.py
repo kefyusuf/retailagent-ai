@@ -56,6 +56,22 @@ from retailagent.infrastructure.db.erp_simulator import (
     get_receipt,
     plan_from_database,
 )
+from retailagent.infrastructure.db.read_tools import PostgresReadBackend
+from retailagent.models.contract import ToolCall
+from retailagent.security.authorization import Grant, Permission
+from retailagent.security.identity import Identity
+from retailagent.tools.catalog import build_registry
+from retailagent.tools.dispatch import (
+    ToolError,
+    ToolErrorCode,
+    ToolResult,
+    dispatch_tool_call,
+)
+from retailagent.tools.schemas import (
+    GetPositionsInput,
+    GetVelocityInput,
+    SimulateTransferInput,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COMPOSE_FILE = REPO_ROOT / "compose.yaml"
@@ -2375,3 +2391,321 @@ def test_synthetic_workflow_plans_executes_and_reconciles(
     assert settled["receipts"] == 2
     assert settled["capacity"][("store-02", "sku-06")] == 0
     assert settled["capacity"][("store-03", "sku-06")] == 0
+
+
+# --- M3-02 typed read-only tools (issue #28) ------------------------------------
+# Real PostgreSQL through the owned fixture. The tools may only read: every
+# tool's own transaction is checked for READ ONLY and a refused write, and the
+# complete contents of every ERP table are compared before and after.
+
+TOOL_SCOPES = frozenset({"inventory:read", "sales:read", "inventory:simulate"})
+TOOL_WIRES = frozenset(
+    {"inventory__get_positions", "sales__get_velocity", "inventory__simulate_transfer"}
+)
+
+
+class _ToolPolicy:
+    def __init__(self, stores: frozenset[str]) -> None:
+        self._grant = Grant(frozenset(Permission), stores)
+
+    def grant_for(self, issuer: str, subject: str) -> Grant | None:
+        return self._grant if (issuer, subject) == (ISSUER, "planner") else None
+
+
+def _full_dump(target: OwnedTarget) -> dict[str, list[tuple[Any, ...]]]:
+    """Every row of every ERP table, through an independent connection."""
+    return {
+        table: sorted(
+            (tuple(r) for r in _sql(target, f"SELECT * FROM {table}")), key=repr
+        )
+        for table in ERP_TABLE_LIST
+    }
+
+
+def _tool_call(wire: str, **arguments: str) -> ToolCall:
+    schema = {
+        "inventory__get_positions": GetPositionsInput,
+        "sales__get_velocity": GetVelocityInput,
+        "inventory__simulate_transfer": SimulateTransferInput,
+    }[wire]
+    return ToolCall(call_id="call-1", name=wire, arguments=schema(**arguments))
+
+
+async def _dispatch_tools(
+    target: OwnedTarget,
+    calls: list[ToolCall],
+    *,
+    stores: frozenset[str] = SYNTHETIC_SCOPE,
+    hook: Any = None,
+    deadline_seconds: float = 8.0,
+) -> list[ToolResult | ToolError]:
+    engine = _engine(target)
+    backend = (
+        PostgresReadBackend(engine)
+        if hook is None
+        else PostgresReadBackend(engine, hook)
+    )
+    results: list[ToolResult | ToolError] = []
+    try:
+        for index, call in enumerate(calls):
+            try:
+                results.append(
+                    await dispatch_tool_call(
+                        build_registry(),
+                        call,
+                        identity=Identity(ISSUER, "planner", "console", TOOL_SCOPES),
+                        policy=_ToolPolicy(stores),
+                        backend=backend,
+                        offered=TOOL_WIRES,
+                        step_id=f"step-{index:04d}",
+                        deadline_seconds=deadline_seconds,
+                    )
+                )
+            except ToolError as error:
+                results.append(error)
+        return results
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.integration
+def test_tools_golden_workflow_reads_only_in_read_only_transactions(
+    migrated: OwnedTarget,
+) -> None:
+    _reset_owned_erp(migrated)
+    _load_synthetic(migrated, generate())
+    before = _full_dump(migrated)
+    observed: list[tuple[str, str, str, str | None]] = []
+
+    async def probe(tool: str, conn: Any) -> None:
+        read_only = (await conn.execute(text("SHOW transaction_read_only"))).scalar()
+        isolation = (await conn.execute(text("SHOW transaction_isolation"))).scalar()
+        refused: str | None = None
+        try:
+            async with conn.begin_nested():
+                await conn.execute(
+                    text("INSERT INTO erp_location VALUES ('probe-loc', 'probe')")
+                )
+        except DBAPIError as exc:
+            refused = getattr(exc.orig, "sqlstate", None)
+        observed.append((tool, read_only, isolation, refused))
+
+    positions, velocity, zero, gap, plan = _run(
+        _dispatch_tools(
+            migrated,
+            [
+                _tool_call(
+                    "inventory__get_positions", location_id="store-01", sku_id="sku-01"
+                ),
+                _tool_call(
+                    "sales__get_velocity",
+                    location_id="store-01",
+                    sku_id="sku-01",
+                    as_of_business_date="2026-03-15",
+                ),
+                _tool_call(
+                    "sales__get_velocity",
+                    location_id="store-02",
+                    sku_id="sku-03",
+                    as_of_business_date="2026-03-15",
+                ),
+                _tool_call(
+                    "sales__get_velocity",
+                    location_id="store-01",
+                    sku_id="sku-04",
+                    as_of_business_date="2026-03-15",
+                ),
+                _tool_call(
+                    "inventory__simulate_transfer",
+                    receiver_location_id="store-01",
+                    sku_id="sku-01",
+                    as_of_business_date="2026-03-15",
+                ),
+            ],
+            hook=probe,
+        )
+    )
+    assert isinstance(positions, ToolResult)
+    assert positions.output.model_dump() == {
+        "location_id": "store-01",
+        "sku_id": "sku-01",
+        "on_hand": 40,
+        "reserved": 0,
+        "available": 40,
+        "version": 1,
+        "observed_at": "2026-03-15T06:00:00Z",
+    }
+    assert isinstance(velocity, ToolResult)
+    v = velocity.output
+    assert (v.status, v.total_units, v.velocity_numerator, v.velocity_denominator) == (
+        "complete",
+        140,
+        10,
+        1,
+    )
+    assert isinstance(zero, ToolResult)
+    assert (zero.output.status, zero.output.total_units) == ("complete", 0)
+    assert isinstance(gap, ToolResult)
+    assert gap.output.status == "insufficient_history"
+    assert gap.output.missing_dates == ["2026-03-08"]
+    assert gap.output.total_units is None
+    assert isinstance(plan, ToolResult)
+    p = plan.output
+    assert (p.outcome, p.initial_risk_units, p.total_units, p.total_cost_minor) == (
+        "full_allocation",
+        30,
+        30,
+        3500,
+    )
+    assert [(ln.donor_location_id, ln.quantity) for ln in p.lines] == [
+        ("store-02", 20),
+        ("store-03", 10),
+    ]
+    assert (
+        plan.evidence.source_versions[0] == "erp_transfer_policy:synthetic-transfer@1"
+    )
+    print(f"[it] tools read-only probes={observed}")
+    assert [o[0] for o in observed] == [
+        "inventory.get_positions",
+        "sales.get_velocity",
+        "sales.get_velocity",
+        "sales.get_velocity",
+        "inventory.simulate_transfer",
+    ]
+    assert all(o[1:] == ("on", "serializable", "25006") for o in observed)
+    assert _full_dump(migrated) == before  # no persistent business state change
+
+
+@pytest.mark.integration
+def test_tools_enforce_scope_before_reading_on_postgres(migrated: OwnedTarget) -> None:
+    _reset_owned_erp(migrated)
+    _load_synthetic(migrated, generate())
+    before = _full_dump(migrated)
+    reads: list[str] = []
+
+    async def count(tool: str, conn: Any) -> None:
+        reads.append(tool)
+
+    narrow = frozenset({"store-01", "store-02"})
+    denied, narrow_plan = _run(
+        _dispatch_tools(
+            migrated,
+            [
+                _tool_call(
+                    "inventory__get_positions", location_id="store-03", sku_id="sku-01"
+                ),
+                _tool_call(
+                    "inventory__simulate_transfer",
+                    receiver_location_id="store-01",
+                    sku_id="sku-01",
+                    as_of_business_date="2026-03-15",
+                ),
+            ],
+            stores=narrow,
+            hook=count,
+        )
+    )
+    assert isinstance(denied, ToolError) and denied.code is ToolErrorCode.DENIED
+    assert reads == ["inventory.simulate_transfer"]  # the denied call read nothing
+    assert isinstance(narrow_plan, ToolResult)
+    assert [ln.donor_location_id for ln in narrow_plan.output.lines] == ["store-02"]
+
+    cross, missing_sku, missing_location = _run(
+        _dispatch_tools(
+            migrated,
+            [
+                _tool_call(
+                    "inventory__simulate_transfer",
+                    receiver_location_id="store-01",
+                    sku_id="sku-08",
+                    as_of_business_date="2026-03-15",
+                ),
+                _tool_call(
+                    "inventory__get_positions", location_id="store-01", sku_id="sku-99"
+                ),
+                _tool_call(
+                    "sales__get_velocity",
+                    location_id="store-99",
+                    sku_id="sku-01",
+                    as_of_business_date="2026-03-15",
+                ),
+            ],
+            stores=SYNTHETIC_SCOPE | {"store-99"},
+        )
+    )
+    assert isinstance(cross, ToolResult)
+    assert cross.output.outcome == "no_feasible_allocation"
+    assert cross.output.lines == []
+    for error in (missing_sku, missing_location):
+        assert isinstance(error, ToolError) and error.code is ToolErrorCode.NOT_FOUND
+    assert _full_dump(migrated) == before
+
+
+@pytest.mark.integration
+def test_tool_timeout_releases_the_connection_and_the_pool_recovers(
+    migrated: OwnedTarget,
+) -> None:
+    _reset_owned_erp(migrated)
+    _load_synthetic(migrated, generate())
+    before = _full_dump(migrated)
+
+    async def scenario() -> tuple[list[Any], list[Any], int]:
+        engine = _engine(migrated)
+        calls = 0
+
+        async def slow_first(tool: str, conn: Any) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await conn.execute(text("SELECT pg_sleep(5)"))
+
+        backend = PostgresReadBackend(engine, slow_first)
+        outcomes: list[Any] = []
+        try:
+            for deadline in (0.5, 5.0):
+                try:
+                    outcomes.append(
+                        await dispatch_tool_call(
+                            build_registry(),
+                            _tool_call(
+                                "inventory__get_positions",
+                                location_id="store-01",
+                                sku_id="sku-01",
+                            ),
+                            identity=Identity(
+                                ISSUER, "planner", "console", TOOL_SCOPES
+                            ),
+                            policy=_ToolPolicy(SYNTHETIC_SCOPE),
+                            backend=backend,
+                            offered=TOOL_WIRES,
+                            step_id="step-timeout",
+                            deadline_seconds=deadline,
+                        )
+                    )
+                except ToolError as error:
+                    outcomes.append(error)
+            async with engine.connect() as conn:
+                sleeping = (
+                    await conn.execute(
+                        text(
+                            "SELECT count(*) FROM pg_stat_activity"
+                            " WHERE query = 'SELECT pg_sleep(5)' AND state = 'active'"
+                        )
+                    )
+                ).scalar()
+            return outcomes, [sleeping], len(asyncio.all_tasks())
+        finally:
+            await engine.dispose()
+
+    started = time.monotonic()
+    (timed_out, recovered), sleeping, tasks = _run(scenario())
+    elapsed = time.monotonic() - started
+    print(
+        f"[it] tool timeout then recovery in {elapsed:.2f}s, active sleeps={sleeping}"
+    )
+    assert isinstance(timed_out, ToolError) and timed_out.code is ToolErrorCode.TIMEOUT
+    assert timed_out.evidence is not None and timed_out.evidence.dispatched is True
+    assert isinstance(recovered, ToolResult)
+    assert tasks == 1
+    assert elapsed < 5  # the 5 s sleep was not awaited to completion
+    assert _full_dump(migrated) == before

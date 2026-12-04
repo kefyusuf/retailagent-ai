@@ -85,4 +85,10 @@ def test_grant_is_immutable() -> None:
 
 
 def test_permissions_are_read_only() -> None:
-    assert {p.value for p in Permission} == {"inventory:read"}
+    # M3-02 adds sales:read and inventory:simulate (side-effect-free D1); still
+    # no write, approval or execution permission.
+    assert {p.value for p in Permission} == {
+        "inventory:read",
+        "sales:read",
+        "inventory:simulate",
+    }

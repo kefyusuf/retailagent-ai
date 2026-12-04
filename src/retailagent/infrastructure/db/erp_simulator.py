@@ -697,3 +697,32 @@ __all__: Sequence[str] = (
     "get_receipt",
     "plan_from_database",
 )
+
+
+@asynccontextmanager
+async def read_only_transaction(engine: AsyncEngine) -> AsyncIterator[AsyncConnection]:
+    """Public entry for read-only tools (M3-02): one SERIALIZABLE READ ONLY
+    transaction on its own connection, with the same timeouts and cleanup as
+    the planner path. Never commits a write."""
+    async with _serializable(engine, read_only=True) as conn:
+        yield conn
+
+
+async def load_plan(
+    conn: AsyncConnection,
+    *,
+    receiver_location_id: str,
+    sku_id: str,
+    as_of_business_date: date,
+    authorized_location_ids: frozenset[str],
+) -> TransferProposal:
+    """Recompute the trusted plan inside an open read-only transaction."""
+    if receiver_location_id not in authorized_location_ids:
+        raise ExecutionScopeError("receiver is outside the trusted scope")
+    return await _load_plan(
+        conn,
+        receiver_location_id=receiver_location_id,
+        sku_id=sku_id,
+        as_of=as_of_business_date,
+        scope=authorized_location_ids,
+    )

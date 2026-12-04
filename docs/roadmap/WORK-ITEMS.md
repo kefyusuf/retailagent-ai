@@ -1,5 +1,5 @@
 # Work item backlog
-Status: Proposed. M1-01..M1-05 merged and M1 closed (main CI run 47326386021); M2-01 and M2-02 merged; M2-03 merged and its remediation #22 accepted and merged (PR #23, main CI run 47355710141); M2-04 merged and M2 closed (main CI run 47360071289); M3-01 in review; M3-02 and later not started.
+Status: Proposed. M1-01..M1-05 merged and M1 closed (main CI run 47326386021); M2-01 and M2-02 merged; M2-03 merged and its remediation #22 accepted and merged (PR #23, main CI run 47355710141); M2-04 merged and M2 closed (main CI run 47360071289); M3-01 merged and accepted (PR #27, main CI run 47419981389 at 180fdaa: 919 unit, 76 PostgreSQL integration); M3-02 in review; M3-03 and later not started.
 
 | ID | Work item | Dependency | Evidence / acceptance |
 |---|---|---|---|

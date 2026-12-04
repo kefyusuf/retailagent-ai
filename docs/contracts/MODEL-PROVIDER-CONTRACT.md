@@ -49,7 +49,7 @@ Benchmark same versioned dataset, prompts, tool schemas, seed where supported, a
   - Each logical segment is lowercase ASCII words of letters and digits joined by single underscores. A segment starts with a letter and has no leading, trailing or double underscore, so the mapping is deterministic and reversible.
   - The wire name is at most 64 characters, and registration rejects any collision.
 
-  This rule was accepted in principle by review 6196240266, and the owner keeps final acceptance. The tool registry that applies it belongs to M3-02.
+  This rule was accepted in principle by review 6196240266, and the owner keeps final acceptance. M3-02 implements it in `retailagent.tools.naming` and the static registry; see [TOOL-CONTRACT.md](TOOL-CONTRACT.md).
 - Request text: every string must be valid UTF-8, and the request is at most 256 KiB as UTF-8. That covers every transmitted field: roles, content, tool-call IDs, tool names, descriptions and schemas, and the output name and schema.
   - The parsed value is then validated in Pydantic strict Python mode, so there is no int/bool/str coercion.
   - This is not a general JSON Schema 2020-12 validator, and no provider dialect is claimed.
