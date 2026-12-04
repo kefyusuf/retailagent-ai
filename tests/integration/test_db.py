@@ -1889,3 +1889,117 @@ def test_erp_receipt_line_order_is_canonical_not_collation(
     replay = _run(_execute(migrated, _request(proposal, scope=scope)))
     assert [ln.donor_location_id for ln in first.lines] == ["Store-z", "store-a"]
     assert first == found == replay
+
+
+# --- M2-03 remediation, review 6190415660 ------------------------------------
+
+
+def _patch_close_after_commit(
+    monkeypatch: pytest.MonkeyPatch, error: BaseException, calls: list[str]
+) -> None:
+    """After the first successful COMMIT, the next AsyncConnection.close()
+    really closes, then raises ``error`` (in-process injection)."""
+    from sqlalchemy.ext.asyncio import AsyncConnection
+
+    real_commit, real_close = AsyncConnection.commit, AsyncConnection.close
+    state = {"committed": False, "raised": False}
+
+    async def commit(self: Any) -> None:
+        await real_commit(self)
+        state["committed"] = True
+        calls.append("commit")
+
+    async def close(self: Any) -> None:
+        await real_close(self)
+        if state["committed"] and not state["raised"]:
+            state["raised"] = True
+            calls.append("close-failed")
+            raise error
+
+    monkeypatch.setattr(AsyncConnection, "commit", commit)
+    monkeypatch.setattr(AsyncConnection, "close", close)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("sqlstate", ["40001", "57014"])
+def test_erp_cleanup_failure_after_confirmed_commit_is_not_a_rollback(
+    migrated: OwnedTarget, monkeypatch: pytest.MonkeyPatch, sqlstate: str
+) -> None:
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    calls: list[str] = []
+    stages: list[tuple[str, int]] = []
+
+    async def trace(stage: str, attempt: int, conn: Any) -> None:
+        stages.append((stage, attempt))
+
+    async def body(engine: Any) -> tuple[TransferReceipt, int, TransferReceipt]:
+        _patch_close_after_commit(monkeypatch, _serialization_error(sqlstate), calls)
+        receipt = await execute_transfer(engine, _request(proposal), hook=trace)
+        monkeypatch.undo()
+        leaked = engine.sync_engine.pool.checkedout()
+        again = await execute_transfer(engine, _request(proposal))  # pool reuse
+        return receipt, int(leaked), again
+
+    receipt, leaked, again = _run(_with_engine(migrated, body))
+    print(f"[it] post-commit cleanup {sqlstate}: calls={calls} stages={stages}")
+    assert calls == ["commit", "close-failed"]
+    assert all(attempt == 1 for _, attempt in stages)  # no second attempt
+    assert not any(stage.startswith("retry:") for stage, _ in stages)
+    assert leaked == 0
+    found = _run(_lookup(migrated, "transfer-0001"))  # fresh engine
+    assert found == receipt == again
+    after = _state(migrated)
+    assert after["receipts"] == 1 and after["in_transit"] == 30
+    assert after["conserved"] == 730
+
+
+@pytest.mark.integration
+def test_erp_expired_budget_stops_before_the_next_attempt(
+    migrated: OwnedTarget,
+) -> None:
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    before = _state(migrated)
+    stages: list[tuple[str, int]] = []
+
+    async def conflict_then_block(stage: str, attempt: int, conn: Any) -> None:
+        stages.append((stage, attempt))
+        if stage == "after_first_donor_update":
+            raise _serialization_error("40001")
+        if stage.startswith("retry:"):
+            time.sleep(0.6)  # blocks the loop past the budget; no timer fires
+
+    async def body(engine: Any) -> int:
+        from sqlalchemy import event
+
+        checkouts: list[int] = []
+        event.listen(
+            engine.sync_engine, "engine_connect", lambda c: checkouts.append(1)
+        )
+        with pytest.raises(ExecutionTimeoutError):
+            await execute_transfer(
+                engine,
+                _request(proposal),
+                hook=conflict_then_block,
+                max_attempts=3,
+                deadline_seconds=0.5,
+            )
+        assert engine.sync_engine.pool.checkedout() == 0
+        return len(checkouts)
+
+    connects = _run(_with_engine(migrated, body))
+    print(f"[it] expired before retry: stages={stages} connects={connects}")
+    assert all(attempt == 1 for _, attempt in stages)
+    assert connects == 1  # no connection acquired for attempt 2
+    assert _state(migrated) == before
+
+
+@pytest.mark.integration
+def test_erp_huge_integer_deadline_is_rejected(migrated: OwnedTarget) -> None:
+    _seed(migrated)
+    proposal = _run(_plan(migrated))
+    before = _state(migrated)
+    with pytest.raises(InvalidExecutionRequestError):
+        _run(_execute(migrated, _request(proposal), deadline_seconds=10**400))
+    assert _state(migrated) == before

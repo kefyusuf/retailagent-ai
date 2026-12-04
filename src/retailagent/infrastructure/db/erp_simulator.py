@@ -46,6 +46,7 @@ Transaction contract
 """
 
 import asyncio
+import logging
 import math
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -87,6 +88,8 @@ from retailagent.domain.transfer_planner import (
 
 Hook = Callable[[str, int, AsyncConnection], Awaitable[None]]
 
+_log = logging.getLogger(__name__)
+
 MAX_ATTEMPTS = 3
 DEADLINE_SECONDS = 15.0
 LOCK_TIMEOUT = "3s"
@@ -107,6 +110,17 @@ class _Progress:
     """Whether COMMIT of the current attempt may have reached the server."""
 
     commit_started: bool = False
+    committed: bool = False
+
+
+def _unknown(cause: BaseException) -> ExecutionOutcomeUnknownError:
+    """Unknown-outcome error that keeps the cleanup diagnostics of its cause."""
+    error = ExecutionOutcomeUnknownError(UNKNOWN_OUTCOME)
+    for source in (cause, cause.__context__):
+        for note in getattr(source, "__notes__", ()):
+            error.add_note(note)
+    error.add_note(f"cause: {type(cause).__name__}")
+    return error
 
 
 def _require_budget(max_attempts: object, deadline_seconds: object) -> None:
@@ -116,8 +130,9 @@ def _require_budget(max_attempts: object, deadline_seconds: object) -> None:
         )
     if (
         type(deadline_seconds) not in (int, float)
-        or not math.isfinite(deadline_seconds)  # type: ignore[arg-type]
+        # Range first: exact comparison, no float conversion of huge ints.
         or not 0 < deadline_seconds <= MAX_DEADLINE_SECONDS  # type: ignore[operator]
+        or not math.isfinite(deadline_seconds)  # type: ignore[arg-type]
     ):
         raise InvalidExecutionRequestError(
             f"deadline_seconds must be finite, positive and at most {MAX_DEADLINE_SECONDS}"
@@ -169,6 +184,14 @@ async def _serializable(
             yield conn
         except asyncio.CancelledError as exc:
             await _discard(conn, exc)
+            raise
+        except BaseException as exc:
+            # Release here so a cleanup failure cannot replace the primary error.
+            try:
+                await conn.close()
+            except Exception as cleanup:
+                exc.add_note(f"connection cleanup failed: {type(cleanup).__name__}")
+                await _discard(conn, exc)
             raise
 
 
@@ -400,175 +423,190 @@ async def _attempt(
     progress: "_Progress",
 ) -> TransferReceipt:
     progress.commit_started = False
+    progress.committed = False
     proposal = request.proposal
-    async with _serializable(engine) as conn:
-        existing = await _receipt_by_key(
-            conn, request.actor_issuer, request.actor_subject, request.action_key
-        )
-        if existing is not None:
-            # Scope first: a caller who cannot see every involved location
-            # learns nothing about the key, not even that it is taken.
-            if not _in_scope(existing, request.authorized_location_ids):
-                raise ExecutionScopeError(SCOPE_DENIED)
-            if existing.payload_digest != digest:
-                raise IdempotencyConflictError(
-                    "action key already used for another payload"
+    try:
+        async with _serializable(engine) as conn:
+            existing = await _receipt_by_key(
+                conn, request.actor_issuer, request.actor_subject, request.action_key
+            )
+            if existing is not None:
+                # Scope first: a caller who cannot see every involved location
+                # learns nothing about the key, not even that it is taken.
+                if not _in_scope(existing, request.authorized_location_ids):
+                    raise ExecutionScopeError(SCOPE_DENIED)
+                if existing.payload_digest != digest:
+                    raise IdempotencyConflictError(
+                        "action key already used for another payload"
+                    )
+                return existing  # read-only replay: the context rolls back
+
+            plan = await _load_plan(
+                conn,
+                receiver_location_id=proposal.receiver_location_id,
+                sku_id=proposal.sku_id,
+                as_of=proposal.as_of_business_date,
+                scope=request.authorized_location_ids,
+            )
+            if plan != proposal:
+                raise StaleProposalError(
+                    "proposal does not match the authoritative plan"
                 )
-            return existing  # read-only replay: the context rolls back
+            outstanding = (
+                await conn.execute(
+                    text(
+                        "SELECT coalesce(sum(l.quantity), 0) FROM erp_transfer_receipt_line l"
+                        " JOIN erp_transfer_receipt t ON t.receipt_id = l.receipt_id"
+                        " WHERE t.receiver_location_id = :r AND t.sku_id = :sku"
+                        " AND t.status = :st"
+                    ),
+                    {
+                        "r": proposal.receiver_location_id,
+                        "sku": proposal.sku_id,
+                        "st": IN_TRANSIT,
+                    },
+                )
+            ).scalar_one()
+            residual = max((plan.initial_risk_units or 0) - outstanding, 0)
+            if proposal.total_units > residual:
+                raise StaleProposalError(
+                    "proposal exceeds the need left after inbound units"
+                )
+            ordered = sorted(proposal.lines, key=lambda line: line.donor_location_id)
+            if any(line.donor_snapshot_version + 1 > STORAGE_MAX for line in ordered):
+                raise StorageBoundError("donor version would exceed the storage bound")
+            await hook("after_validation", attempt, conn)
 
-        plan = await _load_plan(
-            conn,
-            receiver_location_id=proposal.receiver_location_id,
-            sku_id=proposal.sku_id,
-            as_of=proposal.as_of_business_date,
-            scope=request.authorized_location_ids,
-        )
-        if plan != proposal:
-            raise StaleProposalError("proposal does not match the authoritative plan")
-        outstanding = (
+            for index, line in enumerate(ordered):
+                updated = await conn.execute(
+                    text(
+                        "UPDATE erp_inventory SET on_hand = on_hand - :q, version = version + 1,"
+                        " observed_at = :t WHERE location_id = :d AND sku_id = :sku"
+                        " AND version = :v AND on_hand - reserved >= :q"
+                    ),
+                    {
+                        "q": line.quantity,
+                        "t": request.observed_at,
+                        "d": line.donor_location_id,
+                        "sku": proposal.sku_id,
+                        "v": line.donor_snapshot_version,
+                    },
+                )
+                if updated.rowcount != 1:
+                    raise StaleProposalError("donor inventory changed")
+                if index == 0:
+                    await hook("after_first_donor_update", attempt, conn)
+                consumed = await conn.execute(
+                    text(
+                        "UPDATE erp_route SET capacity_remaining_units ="
+                        " capacity_remaining_units - :q WHERE donor_location_id = :d"
+                        " AND receiver_location_id = :r AND sku_id = :sku"
+                        " AND capacity_remaining_units >= :q"
+                    ),
+                    {
+                        "q": line.quantity,
+                        "d": line.donor_location_id,
+                        "r": proposal.receiver_location_id,
+                        "sku": proposal.sku_id,
+                    },
+                )
+                if consumed.rowcount != 1:
+                    raise StaleProposalError("route capacity changed")
+
+            receipt_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO erp_transfer_receipt (actor_issuer, actor_subject, operation,"
+                        " action_key, payload_version, payload_digest, receiver_location_id,"
+                        " sku_id, as_of_business_date, policy_id, policy_version,"
+                        " receiver_snapshot_version, currency, total_units, total_cost_minor,"
+                        " committed_at, status) VALUES (:i, :s, :o, :k, :pv, :pd, :r, :sku,"
+                        " :d, :pid, :pver, :rv, :c, :tu, :tc, :t, :st) RETURNING receipt_id"
+                    ),
+                    {
+                        "i": request.actor_issuer,
+                        "s": request.actor_subject,
+                        "o": OPERATION,
+                        "k": request.action_key,
+                        "pv": PAYLOAD_VERSION,
+                        "pd": digest,
+                        "r": proposal.receiver_location_id,
+                        "sku": proposal.sku_id,
+                        "d": proposal.as_of_business_date,
+                        "pid": proposal.policy_id,
+                        "pver": proposal.policy_version,
+                        "rv": proposal.receiver_snapshot_version,
+                        "c": proposal.currency,
+                        "tu": proposal.total_units,
+                        "tc": proposal.total_cost_minor,
+                        "t": request.observed_at,
+                        "st": IN_TRANSIT,
+                    },
+                )
+            ).scalar_one()
+            receipt_lines = tuple(
+                ReceiptLine(
+                    donor_location_id=line.donor_location_id,
+                    donor_snapshot_version=line.donor_snapshot_version,
+                    quantity=line.quantity,
+                    unit_cost_minor=line.unit_cost_minor,
+                    line_cost_minor=line.line_cost_minor,
+                    lead_days=line.lead_days,
+                )
+                for line in proposal.lines
+            )
             await conn.execute(
                 text(
-                    "SELECT coalesce(sum(l.quantity), 0) FROM erp_transfer_receipt_line l"
-                    " JOIN erp_transfer_receipt t ON t.receipt_id = l.receipt_id"
-                    " WHERE t.receiver_location_id = :r AND t.sku_id = :sku"
-                    " AND t.status = :st"
+                    "INSERT INTO erp_transfer_receipt_line VALUES"
+                    " (:r, :d, :v, :q, :u, :c, :lead)"
                 ),
-                {
-                    "r": proposal.receiver_location_id,
-                    "sku": proposal.sku_id,
-                    "st": IN_TRANSIT,
-                },
+                [
+                    {
+                        "r": receipt_id,
+                        "d": line.donor_location_id,
+                        "v": line.donor_snapshot_version,
+                        "q": line.quantity,
+                        "u": line.unit_cost_minor,
+                        "c": line.line_cost_minor,
+                        "lead": line.lead_days,
+                    }
+                    for line in receipt_lines
+                ],
             )
-        ).scalar_one()
-        residual = max((plan.initial_risk_units or 0) - outstanding, 0)
-        if proposal.total_units > residual:
-            raise StaleProposalError(
-                "proposal exceeds the need left after inbound units"
-            )
-        ordered = sorted(proposal.lines, key=lambda line: line.donor_location_id)
-        if any(line.donor_snapshot_version + 1 > STORAGE_MAX for line in ordered):
-            raise StorageBoundError("donor version would exceed the storage bound")
-        await hook("after_validation", attempt, conn)
+            await hook("before_commit", attempt, conn)
 
-        for index, line in enumerate(ordered):
-            updated = await conn.execute(
-                text(
-                    "UPDATE erp_inventory SET on_hand = on_hand - :q, version = version + 1,"
-                    " observed_at = :t WHERE location_id = :d AND sku_id = :sku"
-                    " AND version = :v AND on_hand - reserved >= :q"
-                ),
-                {
-                    "q": line.quantity,
-                    "t": request.observed_at,
-                    "d": line.donor_location_id,
-                    "sku": proposal.sku_id,
-                    "v": line.donor_snapshot_version,
-                },
-            )
-            if updated.rowcount != 1:
-                raise StaleProposalError("donor inventory changed")
-            if index == 0:
-                await hook("after_first_donor_update", attempt, conn)
-            consumed = await conn.execute(
-                text(
-                    "UPDATE erp_route SET capacity_remaining_units ="
-                    " capacity_remaining_units - :q WHERE donor_location_id = :d"
-                    " AND receiver_location_id = :r AND sku_id = :sku"
-                    " AND capacity_remaining_units >= :q"
-                ),
-                {
-                    "q": line.quantity,
-                    "d": line.donor_location_id,
-                    "r": proposal.receiver_location_id,
-                    "sku": proposal.sku_id,
-                },
-            )
-            if consumed.rowcount != 1:
-                raise StaleProposalError("route capacity changed")
-
-        receipt_id = (
-            await conn.execute(
-                text(
-                    "INSERT INTO erp_transfer_receipt (actor_issuer, actor_subject, operation,"
-                    " action_key, payload_version, payload_digest, receiver_location_id,"
-                    " sku_id, as_of_business_date, policy_id, policy_version,"
-                    " receiver_snapshot_version, currency, total_units, total_cost_minor,"
-                    " committed_at, status) VALUES (:i, :s, :o, :k, :pv, :pd, :r, :sku,"
-                    " :d, :pid, :pver, :rv, :c, :tu, :tc, :t, :st) RETURNING receipt_id"
-                ),
-                {
-                    "i": request.actor_issuer,
-                    "s": request.actor_subject,
-                    "o": OPERATION,
-                    "k": request.action_key,
-                    "pv": PAYLOAD_VERSION,
-                    "pd": digest,
-                    "r": proposal.receiver_location_id,
-                    "sku": proposal.sku_id,
-                    "d": proposal.as_of_business_date,
-                    "pid": proposal.policy_id,
-                    "pver": proposal.policy_version,
-                    "rv": proposal.receiver_snapshot_version,
-                    "c": proposal.currency,
-                    "tu": proposal.total_units,
-                    "tc": proposal.total_cost_minor,
-                    "t": request.observed_at,
-                    "st": IN_TRANSIT,
-                },
-            )
-        ).scalar_one()
-        receipt_lines = tuple(
-            ReceiptLine(
-                donor_location_id=line.donor_location_id,
-                donor_snapshot_version=line.donor_snapshot_version,
-                quantity=line.quantity,
-                unit_cost_minor=line.unit_cost_minor,
-                line_cost_minor=line.line_cost_minor,
-                lead_days=line.lead_days,
-            )
-            for line in proposal.lines
+            if asyncio.get_running_loop().time() >= deadline:
+                # The budget ran out while the loop was busy; COMMIT is not sent.
+                raise ExecutionTimeoutError(
+                    "operation deadline exceeded; nothing committed"
+                )
+            progress.commit_started = True
+            try:
+                await conn.commit()
+                progress.committed = True
+            except DBAPIError as exc:
+                if _sqlstate(exc) in RETRYABLE_SQLSTATES or _is_action_key_race(exc):
+                    progress.commit_started = False
+                    raise  # PostgreSQL reported the rollback: safe to retry.
+                await _discard(conn, exc)
+                raise _unknown(exc) from None
+            except asyncio.CancelledError as exc:
+                await _discard(conn, exc)
+                exc.add_note(UNKNOWN_OUTCOME)
+                raise  # caller or service deadline; the latter maps to unknown
+            except Exception as exc:
+                await _discard(conn, exc)
+                raise _unknown(exc) from None
+    except Exception as exc:
+        if not progress.committed:
+            raise
+        # COMMIT is confirmed; only releasing the connection failed. This is
+        # neither a rollback nor a retryable abort: return the receipt.
+        _log.warning(
+            "connection cleanup failed after confirmed COMMIT: %s",
+            type(exc).__name__,
         )
-        await conn.execute(
-            text(
-                "INSERT INTO erp_transfer_receipt_line VALUES"
-                " (:r, :d, :v, :q, :u, :c, :lead)"
-            ),
-            [
-                {
-                    "r": receipt_id,
-                    "d": line.donor_location_id,
-                    "v": line.donor_snapshot_version,
-                    "q": line.quantity,
-                    "u": line.unit_cost_minor,
-                    "c": line.line_cost_minor,
-                    "lead": line.lead_days,
-                }
-                for line in receipt_lines
-            ],
-        )
-        await hook("before_commit", attempt, conn)
-
-        if asyncio.get_running_loop().time() >= deadline:
-            # The budget ran out while the loop was busy; COMMIT is not sent.
-            raise ExecutionTimeoutError(
-                "operation deadline exceeded; nothing committed"
-            )
-        progress.commit_started = True
-        try:
-            await conn.commit()
-        except DBAPIError as exc:
-            if _sqlstate(exc) in RETRYABLE_SQLSTATES or _is_action_key_race(exc):
-                progress.commit_started = False
-                raise  # PostgreSQL reported the rollback: safe to retry.
-            await _discard(conn, exc)
-            raise ExecutionOutcomeUnknownError(UNKNOWN_OUTCOME) from None
-        except asyncio.CancelledError as exc:
-            await _discard(conn, exc)
-            exc.add_note(UNKNOWN_OUTCOME)
-            raise  # caller or service deadline; the latter maps to unknown
-        except Exception as exc:
-            await _discard(conn, exc)
-            raise ExecutionOutcomeUnknownError(UNKNOWN_OUTCOME) from None
+        await _discard(conn, exc)
     return TransferReceipt(
         receipt_id=receipt_id,
         actor_issuer=request.actor_issuer,
@@ -620,6 +658,12 @@ async def execute_transfer(
     try:
         async with budget:
             for attempt in range(1, max_attempts + 1):
+                # The timer fires only on a loop iteration; check explicitly so
+                # no attempt starts after the budget (earlier ones rolled back).
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise ExecutionTimeoutError(
+                        "operation deadline exceeded; nothing committed"
+                    )
                 try:
                     return await _attempt(
                         engine, request, digest, attempt, step, deadline, progress
@@ -637,11 +681,11 @@ async def execute_transfer(
             raise ExecutionRetryExhaustedError(
                 "serialization conflicts persisted; nothing committed"
             )
-    except TimeoutError:
+    except TimeoutError as expired:
         if not budget.expired():
             raise
         if progress.commit_started:
-            raise ExecutionOutcomeUnknownError(UNKNOWN_OUTCOME) from None
+            raise _unknown(expired) from None
         raise ExecutionTimeoutError(
             "operation deadline exceeded; nothing committed"
         ) from None
