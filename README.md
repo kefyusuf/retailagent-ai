@@ -3,7 +3,7 @@
 Production-oriented agentic AI for retail inventory operations. An independent portfolio project using synthetic data and simulated enterprise systems; no affiliation with LC Waikiki and no access to its systems.
 
 ## Status
-Foundation v0.1 with an API skeleton only (M1-02): installable package and a FastAPI app exposing liveness/readiness probes and RFC 9457 problem details. No business endpoints, database, agents, cloud deployment, model benchmarks or production claims yet.
+Foundation v0.1 with an API skeleton (M1-02) and a local PostgreSQL/Alembic foundation (M1-03): FastAPI liveness/readiness probes, RFC 9457 problem details, async database engine and an empty baseline migration. No business endpoints, domain tables, agents, cloud deployment, model benchmarks or production claims yet.
 
 ## Flagship workflow
 Identify seven-day stockout risks for a region, propose feasible transfers with policy citations, obtain an authorized human approval, execute in a simulated ERP, and independently reconcile the resulting transfer. Deterministic code owns business arithmetic, authorization and side effects; LLMs interpret and coordinate.
@@ -36,10 +36,31 @@ uv run --locked mypy src
 uv build
 ```
 
+Local database (PostgreSQL 17 via Docker Compose, loopback port 55432 by default):
+
+```text
+cp .env.example .env          # then replace REPLACE_ME with a generated password
+docker compose up -d --wait db
+uv run --locked --env-file .env alembic upgrade head
+uv run --locked --env-file .env alembic current
+```
+
+`.env` is ignored by git. The database password reaches the container as a Compose secret. Migrations are an explicit command and never run at application startup. The local database uses a single owner role; separate least-privilege migration and runtime roles are required before any external deployment and are not implemented yet. `docker compose stop` keeps data; do not use `down --volumes` unless you mean to delete the local database.
+
 Run the API locally (loopback only):
 
 ```text
-uv run --locked uvicorn retailagent.api.app:create_app --factory --host 127.0.0.1 --port 8000
+uv run --locked --env-file .env uvicorn retailagent.api.app:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-`GET /health/live` reports that the process responds. `GET /health/ready` reports only that application startup completed; it checks no external dependency yet (database readiness arrives with M1-03).
+On Windows add `--loop asyncio:SelectorEventLoop`: psycopg's async mode cannot use the default Proactor event loop, and readiness then always reports 503.
+
+`GET /health/live` reports that the process responds and never touches the database. `GET /health/ready` returns 200 only after startup and while an authenticated `SELECT 1` succeeds within about 3 seconds; it is checked on every request and recovers on its own after a database outage. It does not verify migration state. Missing or invalid `RETAILAGENT_DATABASE_URL` keeps the app live but never ready.
+
+Integration tests need a disposable Compose project (they stop and restart its `db` service):
+
+```text
+uv run --locked pytest -m integration   # needs RETAILAGENT_IT_DATABASE_URL and RETAILAGENT_IT_COMPOSE_PROJECT
+```
+
+Troubleshooting: readiness 503 with a running container usually means a wrong password or port in `.env`, or the Windows event-loop issue above. `docker compose ps` shows container health (`pg_isready`), which is not the same as the application's authenticated check.

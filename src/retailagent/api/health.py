@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from retailagent.api.errors import PROBLEM_RESPONSE, problem_response
+from retailagent.infrastructure.db import ping
 
 router = APIRouter(prefix="/health", tags=["health"])
 
@@ -31,8 +32,12 @@ def live() -> LiveStatus:
     response_model=ReadyStatus,
     responses={HTTPStatus.SERVICE_UNAVAILABLE.value: PROBLEM_RESPONSE},
 )
-def ready(request: Request) -> ReadyStatus | JSONResponse:
-    """Report whether application startup has completed."""
-    if not request.app.state.ready:
+async def ready(request: Request) -> ReadyStatus | JSONResponse:
+    """Report readiness: startup completed and the database answers ``SELECT 1``.
+
+    Checked on every request (no cached result). Does not verify schema state.
+    """
+    state = request.app.state
+    if not state.started or state.engine is None or not await ping(state.engine):
         return problem_response(HTTPStatus.SERVICE_UNAVAILABLE)
     return ReadyStatus()
