@@ -22,7 +22,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -98,31 +98,78 @@ def _db_container_ids(run: Runner, target: OwnedTarget) -> list[str]:
 
 
 def provision(run: Runner, project: str, port: int, password: str) -> OwnedTarget:
-    """Create and verify a fresh disposable database. Raises before mutating."""
+    """Create and verify a fresh disposable database.
+
+    Preflight failures raise before any mutation. Once ``up`` has been issued,
+    a failure removes this run's Compose project (containers and network,
+    never the volume) only if ownership is re-established; otherwise the
+    resources are retained and reported. The original error is re-raised.
+    """
     if not project.startswith(PROJECT_PREFIX) or len(project) <= len(PROJECT_PREFIX):
         raise UnsafeTargetError("project name is not a disposable test project")
     for kind in ("ps -a", "volume ls", "network ls"):
         listed = run(["docker", *kind.split(), "-q", *_label_filter(project)], None)
         if listed.strip():
             raise UnsafeTargetError(f"project already has resources ({kind})")
-    run(_compose(project, "up", "-d", "--wait", "db"), _compose_env(port, password))
     created = OwnedTarget(project=project, port=port, password=password)
-    ids = _db_container_ids(run, created)
-    if len(ids) != 1:
-        raise UnsafeTargetError("expected exactly one db container after creation")
-    target = OwnedTarget(
-        project=project, port=port, password=password, container_id=ids[0]
-    )
-    verify_running(run, target)
+    try:
+        run(_compose(project, "up", "-d", "--wait", "db"), _compose_env(port, password))
+        ids = _db_container_ids(run, created)
+        if len(ids) != 1:
+            raise UnsafeTargetError("expected exactly one db container after creation")
+        target = replace(created, container_id=ids[0])
+        verify_running(run, target)
+    except Exception as error:
+        _cleanup_failed_provision(run, created, error)
+        raise
     return target
 
 
+def _cleanup_failed_provision(
+    run: Runner, created: OwnedTarget, error: Exception
+) -> None:
+    """``compose down`` this project only if ownership is proven; never masks
+    ``error``. Ambiguous ownership (missing, duplicated or foreign resources,
+    or Docker unable to answer) retains everything."""
+    project = created.project
+    observed: list[str] = []
+    try:
+        observed = _db_container_ids(run, created)
+        owned = len(observed) == 1
+        if owned:
+            verify_identity(run, replace(created, container_id=observed[0]))
+    except Exception:
+        owned = False
+    if not owned:
+        seen = ", ".join(cid[:12] for cid in observed) or "none"
+        error.add_note(
+            f"ownership not established, no cleanup; resources retained for "
+            f"project {project} (db containers: {seen})"
+        )
+    else:
+        try:
+            run(_compose(project, "down"), _compose_env(created.port, created.password))
+        except Exception as cleanup_error:
+            error.add_note(
+                f"cleanup failed, resources retained for project {project}: "
+                f"{type(cleanup_error).__name__}"
+            )
+    error.add_note(f"volume {created.volume} kept")
+
+
 def verify_identity(run: Runner, target: OwnedTarget) -> None:
-    """The project's only db container is still the one captured at creation."""
+    """The project's only container is still the db container captured at
+    creation, so project-wide Compose commands affect nothing else."""
     if not target.container_id:
         raise UnsafeTargetError("no captured container identity")
     if _db_container_ids(run, target) != [target.container_id]:
         raise UnsafeTargetError("db container is missing, replaced or duplicated")
+    everything = run(
+        ["docker", "ps", "-a", "-q", "--no-trunc", *_label_filter(target.project)],
+        None,
+    ).split()
+    if everything != [target.container_id]:
+        raise UnsafeTargetError("project contains containers other than the db")
     labels = {
         "com.docker.compose.project": target.project,
         "com.docker.compose.service": "db",
@@ -258,10 +305,16 @@ def _docker_state(
     service: str = "db",
     mapped: str = f"{LOOPBACK}:{PORT}",
     health: str = "healthy",
+    project_ids: str | None = None,
 ) -> dict[str, str]:
     """Responses describing the current Docker state of the test project."""
+    everything = listed if project_ids is None else project_ids
     return {
         f"-p {PROJECT} ps -a -q --no-trunc db": f"{listed}\n" if listed else "",
+        # Project-wide listing with full IDs; distinct from the preflight query.
+        f"ps -a -q --no-trunc --filter label=com.docker.compose.project={PROJECT}": (
+            f"{everything}\n" if everything else ""
+        ),
         '.Config.Labels "com.docker.compose.project"': f"{project}\n",
         '.Config.Labels "com.docker.compose.service"': f"{service}\n",
         "docker port": f"{mapped}\n" if mapped else "",
@@ -287,6 +340,131 @@ def test_provision_rejects_preexisting_resources_before_mutation(
     with pytest.raises(UnsafeTargetError):
         provision(run, PROJECT, PORT, "pw")
     assert not run.mutated()
+
+
+class FailingRunner(RecordingRunner):
+    """RecordingRunner that raises for commands containing a given substring."""
+
+    def __init__(
+        self, responses: Mapping[str, str], failures: Mapping[str, Exception]
+    ) -> None:
+        super().__init__(responses)
+        self.failures = dict(failures)
+
+    def __call__(self, cmd: list[str], env: Mapping[str, str] | None) -> str:
+        joined = " ".join(cmd)
+        for key, error in self.failures.items():
+            if key in joined:
+                self.calls.append(cmd)
+                raise error
+        return super().__call__(cmd, env)
+
+
+def _compose_down() -> list[str]:
+    return _compose(PROJECT, "down")
+
+
+def test_failed_up_cleans_up_only_this_run_and_keeps_volume() -> None:
+    error = RuntimeError("compose up timed out")
+    run = FailingRunner(_docker_state(), {" up -d --wait db": error})
+    with pytest.raises(RuntimeError) as info:
+        provision(run, PROJECT, PORT, "pw")
+    assert info.value is error
+    assert run.calls[-1] == _compose_down()
+    assert not any("-v" in cmd or "--volumes" in cmd for cmd in run.calls)
+    assert not any("prune" in cmd for cmd in run.calls)
+    assert f"{PROJECT}_db_data" in "\n".join(getattr(error, "__notes__", []))
+
+
+def test_failed_post_up_port_check_on_owned_container_cleans_up() -> None:
+    run = RecordingRunner(_docker_state(mapped="0.0.0.0:1"))
+    with pytest.raises(UnsafeTargetError):
+        provision(run, PROJECT, PORT, "pw")
+    assert run.calls[-1] == _compose_down()
+
+
+def _assert_retained_without_cleanup(
+    run: RecordingRunner, error: BaseException
+) -> None:
+    after_up = run.calls[
+        [" ".join(c) for c in run.calls].index(
+            " ".join(_compose(PROJECT, "up", "-d", "--wait", "db"))
+        )
+        + 1 :
+    ]
+    verbs = {"up", "stop", "start", "restart", "down", "rm", "create", "kill"}
+    assert not any(verbs & set(cmd) for cmd in after_up)
+    assert not any("prune" in cmd for cmd in run.calls)
+    notes = "\n".join(getattr(error, "__notes__", []))
+    assert "ownership not established" in notes
+    assert f"resources retained for project {PROJECT}" in notes
+    assert f"{PROJECT}_db_data" in notes
+
+
+AMBIGUOUS = {
+    "missing": {"listed": ""},
+    "duplicated": {"listed": f"{CID}\n{OTHER_CID}"},
+    "foreign-project-label": {"project": "retailagent-dev"},
+    "foreign-service-label": {"service": "other"},
+    "extra-container-in-project": {"project_ids": f"{CID}\n{OTHER_CID}"},
+}
+
+
+@pytest.mark.parametrize("state", AMBIGUOUS.values(), ids=AMBIGUOUS.keys())
+def test_ambiguous_ownership_after_verification_failure_retains_resources(
+    state: dict[str, str],
+) -> None:
+    run = RecordingRunner(_docker_state(**state))
+    with pytest.raises(UnsafeTargetError) as info:
+        provision(run, PROJECT, PORT, "pw")
+    _assert_retained_without_cleanup(run, info.value)
+
+
+@pytest.mark.parametrize("state", AMBIGUOUS.values(), ids=AMBIGUOUS.keys())
+def test_ambiguous_ownership_after_failed_up_retains_resources(
+    state: dict[str, str],
+) -> None:
+    error = RuntimeError("compose up timed out")
+    run = FailingRunner(_docker_state(**state), {" up -d --wait db": error})
+    with pytest.raises(RuntimeError) as info:
+        provision(run, PROJECT, PORT, "pw")
+    assert info.value is error
+    _assert_retained_without_cleanup(run, error)
+
+
+def test_docker_failure_during_ownership_check_retains_resources() -> None:
+    error = RuntimeError("compose up timed out")
+    run = FailingRunner(
+        _docker_state(),
+        {" up -d --wait db": error, "docker inspect": RuntimeError("daemon gone")},
+    )
+    with pytest.raises(RuntimeError) as info:
+        provision(run, PROJECT, PORT, "pw")
+    assert info.value is error
+    _assert_retained_without_cleanup(run, error)
+
+
+def test_retained_resources_are_reported_by_container_identity() -> None:
+    run = RecordingRunner(_docker_state(listed=f"{CID}\n{OTHER_CID}"))
+    with pytest.raises(UnsafeTargetError) as info:
+        provision(run, PROJECT, PORT, "pw")
+    notes = "\n".join(getattr(info.value, "__notes__", []))
+    assert CID[:12] in notes
+    assert OTHER_CID[:12] in notes
+
+
+def test_cleanup_failure_does_not_mask_provisioning_error() -> None:
+    error = RuntimeError("compose up timed out")
+    run = FailingRunner(
+        _docker_state(),
+        {" up -d --wait db": error, f"-p {PROJECT} down": RuntimeError("daemon gone")},
+    )
+    with pytest.raises(RuntimeError) as info:
+        provision(run, PROJECT, PORT, "pw")
+    assert info.value is error
+    notes = "\n".join(getattr(error, "__notes__", []))
+    assert "cleanup failed" in notes
+    assert PROJECT in notes
 
 
 def test_provision_captures_full_container_id() -> None:
