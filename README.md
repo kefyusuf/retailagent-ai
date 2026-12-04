@@ -24,3 +24,14 @@ Python 3.12+, FastAPI, Pydantic, SQLAlchemy, Alembic, PostgreSQL/pgvector, LangG
 
 ## Development
 Review the proposed baseline; approve M0 before writing application code. Follow one work item at a time. Keep synthetic data only, avoid production credentials, and do not represent planned metrics as measured results. License and public visibility require owner decision; no open-source license is implied.
+
+Local setup (Python 3.13, [uv](https://docs.astral.sh/uv/)):
+
+```text
+uv sync --locked
+uv run --locked pytest -q
+uv run --locked ruff check .
+uv run --locked ruff format --check .
+uv run --locked mypy src
+uv build
+```
