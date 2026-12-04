@@ -38,6 +38,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import StrEnum
+from string import ascii_uppercase
 
 from retailagent.domain.inventory import (
     DailySales,
@@ -69,13 +70,14 @@ class PlanningOutcome(StrEnum):
 
 
 def _require_currency(value: object) -> str:
+    # Exactly three characters, each in A-Z. isupper() alone accepts uncased
+    # characters such as digits, punctuation and NUL ("A1B", "T-Y", "A\x00B").
     if not (
         isinstance(value, str)
         and len(value) == 3
-        and value.isascii()
-        and value.isupper()
+        and all(char in ascii_uppercase for char in value)
     ):
-        raise DomainValueError("currency must be a three-letter uppercase code")
+        raise DomainValueError("currency must be three uppercase ASCII letters")
     return value
 
 

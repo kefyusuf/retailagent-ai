@@ -654,3 +654,38 @@ def test_greedy_is_bounded_monotone_and_replayable(seed: int) -> None:
             if r.donor_location_id == ln.donor_location_id
         )
         assert ln.quantity == min(ln.donor_transferable_units, cap)
+
+
+# --- F-M202-01: currency must be exactly three uppercase ASCII letters --------
+
+BAD_CURRENCIES = [
+    "A1B",
+    "T-Y",
+    "A\x00B",
+    "TR ",
+    " TR",
+    "TRY ",
+    "ÄBC",
+    "Try",
+    "123",
+    "TR",
+    "TRYY",
+]
+
+
+@pytest.mark.parametrize("currency", BAD_CURRENCIES, ids=repr)
+def test_policy_currency_must_be_three_uppercase_ascii_letters(currency: str) -> None:
+    with pytest.raises(DomainValueError):
+        _policy(currency=currency)
+
+
+@pytest.mark.parametrize("currency", BAD_CURRENCIES, ids=repr)
+def test_route_currency_must_be_three_uppercase_ascii_letters(currency: str) -> None:
+    with pytest.raises(DomainValueError):
+        _route("store-a", currency=currency)
+
+
+@pytest.mark.parametrize("currency", ["TRY", "EUR", "XYZ"])
+def test_three_uppercase_ascii_letters_are_accepted(currency: str) -> None:
+    assert _policy(currency=currency).currency == currency
+    assert _route("store-a", currency=currency).currency == currency
