@@ -1,9 +1,14 @@
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import create_engine, pool
+from sqlalchemy import URL, create_engine, pool
 
-from retailagent.infrastructure.db import DATABASE_URL_ENV, database_url_from_env
+from retailagent.infrastructure.db import (
+    DATABASE_URL_ENV,
+    DatabaseConfigError,
+    database_url_from_env,
+    parse_database_url,
+)
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -21,11 +26,15 @@ if config.config_file_name is not None:
 target_metadata = None
 
 
-def _database_url() -> str:
-    url = database_url_from_env()
-    if url is None:
+def _database_url() -> URL:
+    """Validate before any connection; same rules as the application."""
+    raw = database_url_from_env()
+    if raw is None:
         raise SystemExit(f"{DATABASE_URL_ENV} must be set to run migrations.")
-    return url
+    try:
+        return parse_database_url(raw)
+    except DatabaseConfigError as exc:
+        raise SystemExit(f"{DATABASE_URL_ENV} is invalid: {exc}.") from None
 
 
 def run_migrations_offline() -> None:

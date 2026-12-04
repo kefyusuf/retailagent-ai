@@ -25,7 +25,11 @@ services:
 
 secrets:
   db_password:
-    environment: RETAILAGENT_DB_PASSWORD
+    # Fail closed without printing the value: when RETAILAGENT_DB_PASSWORD is
+    # unset or empty this resolves to "" and Compose rejects the project
+    # ("secret ... must declare either `file` or `environment`") before
+    # creating any resource. When set, it resolves to the variable name only.
+    environment: ${RETAILAGENT_DB_PASSWORD:+RETAILAGENT_DB_PASSWORD}
 
 volumes:
   db_data:
