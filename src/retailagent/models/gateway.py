@@ -1,47 +1,20 @@
-"""Single-call model gateway (M3-01): capability, budget, deadline and
-response validation around one injected ``ModelAdapter``.
+"""Provider-neutral validation, accounting, and deadline for one model call.
 
-Order of checks for one call:
-1. The whole-call deadline starts at gateway entry (absolute, monotonic).
-2. Request type, adapter capabilities, model ID, output limit and the
-   external-transfer approval; no dispatch if any fails.
-3. Token reservation (``estimate_reservation``) against the per-call budget
-   and the context window (input plus output); no dispatch if it does not fit.
-4. The remaining time is checked; an expired deadline is ``TIMEOUT`` with no
-   dispatch.
-5. One ``await adapter.generate(request)`` under ``asyncio.timeout_at`` for
-   the same deadline. Expiry is ``TIMEOUT``; a ``TimeoutError`` the adapter
-   raised itself is ``PROVIDER_TIMEOUT``. External cancellation propagates
-   unchanged. No retry, fallback or routing.
-6. Metadata and usage validation, usage reconciliation (overrun is
-   ``BUDGET_EXCEEDED``; missing usage stays unknown), then strict result
-   validation.
-7. The deadline is checked again after validation: a result or error produced
-   past the deadline is discarded and reported as ``TIMEOUT``.
+Offline adapters use the local reservation estimate. Counted adapters prepare
+one provider payload, count its input, and generate only after the token,
+context, and monetary checks pass. Both I/O phases share the same absolute
+deadline. Cancellation propagates and neither phase is retried.
 
-asyncio cannot interrupt synchronous work: a blocking adapter or validator
-delays detection until it yields or returns. The gateway bounds its own work
-(schema subset, size and depth caps) and never returns a late result; it does
-not enforce a hard CPU deadline.
-
-Metadata: pre-dispatch failures carry none. On success, ``elapsed_seconds``
-runs from gateway entry to the end of the adapter call and metadata checks
-(before result validation); on errors it runs to the final deadline check. Once dispatched, every error
-carries metadata with the reservation, the elapsed time and the cost status;
-usage stays ``None`` (``usage_reconciled=False``) unless valid usage was
-reported. Untrusted provider identifiers appear only on successful results.
-
-Budget limits: the reservation is a synthetic heuristic (UTF-8 bytes / 4 of
-every transmitted field plus fixed overheads plus ``max_output_tokens``). It
-is not a tokenizer and is not a proven upper bound for any provider. A local
-cap cannot stop a provider from consuming tokens that it later reports; the
-overrun is surfaced, not prevented. There is no shared ledger across calls and
-no money.
+The gateway validates reported usage before interpreting model output and
+checks the deadline again before returning. Metadata distinguishes count and
+inference attempts; an attempted request may end with unknown usage or cost.
+The deadline is cooperative and a local cost estimate cannot cap provider bills.
 """
 
 import asyncio
 import json
 import math
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
@@ -52,6 +25,7 @@ from retailagent.models.contract import (
     MAX_TOKENS,
     Capability,
     CostStatus,
+    CountedModelAdapter,
     ErrorCode,
     FinishReason,
     ModelAdapter,
@@ -60,6 +34,7 @@ from retailagent.models.contract import (
     ModelError,
     ModelRequest,
     ModelResult,
+    PreparedModelCall,
     RawModelResponse,
     RawToolCall,
     RequestMode,
@@ -88,6 +63,10 @@ ADAPTER_CODES = frozenset(
         ErrorCode.PROVIDER_TIMEOUT,
         ErrorCode.SCRIPT_EXHAUSTED,
         ErrorCode.SCRIPT_MISMATCH,
+        ErrorCode.INVALID_RESPONSE,
+        ErrorCode.UNSUPPORTED_CAPABILITY,
+        ErrorCode.BUDGET_DENIED,
+        ErrorCode.DATA_TRANSFER_NOT_APPROVED,
     }
 )
 
@@ -284,10 +263,51 @@ def _interpret(
     return TextResult(text, metadata)
 
 
+@dataclass
+class _Dispatch:
+    reserved: int = 0
+    counted_input_tokens: int | None = None
+    input_count_dispatched: bool = False
+    inference_dispatched: bool = False
+    estimated_cost_microusd: int | None = None
+
+
+async def _generate_counted(
+    prepared: PreparedModelCall,
+    request: ModelRequest,
+    caps: ModelCapabilities,
+    dispatch: _Dispatch,
+    deadline: float,
+) -> RawModelResponse:
+    loop = asyncio.get_running_loop()
+    if loop.time() >= deadline:
+        raise ModelError(ErrorCode.TIMEOUT)
+    dispatch.input_count_dispatched = True
+    counted = await prepared.count_input()
+    if type(counted) is not int or not 0 <= counted <= MAX_TOKENS:
+        raise ModelError(ErrorCode.INVALID_RESPONSE)
+    dispatch.counted_input_tokens = counted
+    reserved = counted + request.max_output_tokens
+    if (
+        counted > prepared.max_input_tokens
+        or reserved > request.token_budget
+        or prepared.estimate_cost(counted, request.max_output_tokens)
+        > prepared.max_cost_microusd
+    ):
+        raise ModelError(ErrorCode.BUDGET_DENIED)
+    if reserved > caps.max_context_tokens:
+        raise ModelError(ErrorCode.UNSUPPORTED_CAPABILITY)
+    dispatch.reserved = reserved
+    if loop.time() >= deadline:
+        raise ModelError(ErrorCode.TIMEOUT)
+    dispatch.inference_dispatched = True
+    return await prepared.generate()
+
+
 def _metadata(
     request: ModelRequest,
     caps: ModelCapabilities,
-    reserved: int,
+    dispatch: _Dispatch,
     elapsed: float,
     *,
     finish: FinishReason | None = None,
@@ -295,6 +315,11 @@ def _metadata(
     provider_request_id: str | None = None,
     returned_model: str | None = None,
 ) -> ResponseMetadata:
+    cost = (
+        CostStatus.UNKNOWN if caps.external_data_transfer else CostStatus.ZERO_OFFLINE
+    )
+    if dispatch.estimated_cost_microusd is not None:
+        cost = CostStatus.ESTIMATED
     return ResponseMetadata(
         contract_version=CONTRACT_VERSION,
         request_id=request.request_id,
@@ -305,15 +330,19 @@ def _metadata(
         finish_reason=finish,
         elapsed_seconds=elapsed,
         usage=usage,
-        reserved_tokens=reserved,
+        reserved_tokens=dispatch.reserved,
         usage_reconciled=usage is not None,
-        cost=CostStatus.UNKNOWN
-        if caps.external_data_transfer
-        else CostStatus.ZERO_OFFLINE,
+        cost=cost,
+        input_count_dispatched=dispatch.input_count_dispatched,
+        inference_dispatched=dispatch.inference_dispatched,
+        estimated_cost_microusd=dispatch.estimated_cost_microusd,
+        counted_input_tokens=dispatch.counted_input_tokens,
     )
 
 
-async def call_model(adapter: ModelAdapter, request: ModelRequest) -> ModelResult:
+async def call_model(
+    adapter: ModelAdapter | CountedModelAdapter, request: ModelRequest
+) -> ModelResult:
     """Run exactly one validated model call. Every failure is ``ModelError``."""
     loop = asyncio.get_running_loop()
     started = loop.time()
@@ -321,29 +350,50 @@ async def call_model(adapter: ModelAdapter, request: ModelRequest) -> ModelResul
         raise ModelError(ErrorCode.INVALID_REQUEST)
     deadline = started + request.deadline_seconds
     caps = _check_capabilities(adapter.capabilities, request)
-    reserved = estimate_reservation(request)
-    if reserved > request.token_budget:
-        raise ModelError(ErrorCode.BUDGET_DENIED)
-    if reserved > caps.max_context_tokens:  # window covers input and output
-        raise ModelError(ErrorCode.UNSUPPORTED_CAPABILITY)
+    dispatch = _Dispatch()
     if loop.time() >= deadline:
         raise ModelError(ErrorCode.TIMEOUT)  # expired before dispatch
 
     budget = asyncio.timeout_at(deadline)
     failure: ErrorCode | None = None
     raw: object = None
+    prepared: PreparedModelCall | None = None
     try:
         async with budget:
-            raw = await adapter.generate(request)
+            if isinstance(adapter, CountedModelAdapter):
+                prepared = adapter.prepare(request)
+                raw = await _generate_counted(
+                    prepared, request, caps, dispatch, deadline
+                )
+            else:
+                reserved = estimate_reservation(request)
+                if reserved > request.token_budget:
+                    raise ModelError(ErrorCode.BUDGET_DENIED)
+                if reserved > caps.max_context_tokens:
+                    raise ModelError(ErrorCode.UNSUPPORTED_CAPABILITY)
+                if loop.time() >= deadline:
+                    raise ModelError(ErrorCode.TIMEOUT)
+                dispatch.reserved = reserved
+                dispatch.inference_dispatched = True
+                raw = await adapter.generate(request)
     except TimeoutError:
         failure = ErrorCode.TIMEOUT if budget.expired() else ErrorCode.PROVIDER_TIMEOUT
+    except ModelError as exc:
+        failure = exc.code
     except ModelAdapterError as exc:
         failure = exc.code if exc.code in ADAPTER_CODES else ErrorCode.PROVIDER_FAILURE
     except Exception:  # noqa: BLE001 - normalized; provider text never surfaces
         failure = ErrorCode.PROVIDER_FAILURE
     # Raised outside the handler: the provider exception is not kept as context.
     if failure is not None:
-        meta = _metadata(request, caps, reserved, loop.time() - started)
+        elapsed = loop.time() - started
+        if started + elapsed >= deadline:
+            failure = ErrorCode.TIMEOUT
+        meta = (
+            _metadata(request, caps, dispatch, elapsed)
+            if dispatch.input_count_dispatched or dispatch.inference_dispatched
+            else None
+        )
         raise ModelError(failure, meta) from None
 
     usage: Usage | None = None
@@ -353,6 +403,23 @@ async def call_model(adapter: ModelAdapter, request: ModelRequest) -> ModelResul
             raise ModelError(ErrorCode.INVALID_RESPONSE)
         usage = _usage(raw)
         finish = _finish(raw.finish_reason)
+        if prepared is not None:
+            if usage is not None and raw.pricing_verified is True:
+                dispatch.estimated_cost_microusd = prepared.estimate_cost(
+                    usage.input_tokens, usage.output_tokens
+                )
+            if usage is not None and (
+                usage.input_tokens > prepared.max_input_tokens
+                or (
+                    dispatch.estimated_cost_microusd is not None
+                    and dispatch.estimated_cost_microusd > prepared.max_cost_microusd
+                )
+            ):
+                raise ModelError(ErrorCode.BUDGET_EXCEEDED)
+            if finish in (FinishReason.STOP, FinishReason.TOOL_CALLS) and (
+                usage is None or dispatch.estimated_cost_microusd is None
+            ):
+                raise ModelError(ErrorCode.INVALID_RESPONSE)
         ids = (
             _optional_label(raw.provider_request_id),
             _optional_label(raw.returned_model),
@@ -366,7 +433,7 @@ async def call_model(adapter: ModelAdapter, request: ModelRequest) -> ModelResul
         meta = _metadata(
             request,
             caps,
-            reserved,
+            dispatch,
             loop.time() - started,
             finish=finish,
             usage=usage,
@@ -384,7 +451,7 @@ async def call_model(adapter: ModelAdapter, request: ModelRequest) -> ModelResul
     if isinstance(outcome, ErrorCode):
         finish_reason = _finish(getattr(raw, "finish_reason", None))
         meta = _metadata(
-            request, caps, reserved, elapsed, finish=finish_reason, usage=usage
+            request, caps, dispatch, elapsed, finish=finish_reason, usage=usage
         )
         raise ModelError(outcome, meta) from None
     return outcome

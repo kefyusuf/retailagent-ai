@@ -74,7 +74,15 @@ import types
 from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Literal, Protocol, Union, get_args, get_origin
+from typing import (
+    Any,
+    Literal,
+    Protocol,
+    Union,
+    get_args,
+    get_origin,
+    runtime_checkable,
+)
 
 from pydantic import BaseModel
 from pydantic.types import AllowInfNan, Strict
@@ -127,6 +135,7 @@ class FinishReason(StrEnum):
 class CostStatus(StrEnum):
     ZERO_OFFLINE = "zero_offline"  # offline adapter: no provider was paid
     UNKNOWN = "unknown"  # never reported as zero
+    ESTIMATED = "estimated"
 
 
 class ErrorCode(StrEnum):
@@ -202,6 +211,10 @@ class ResponseMetadata:
     reserved_tokens: int
     usage_reconciled: bool
     cost: CostStatus
+    input_count_dispatched: bool = False
+    inference_dispatched: bool = False
+    estimated_cost_microusd: int | None = None
+    counted_input_tokens: int | None = None
 
     def log_fields(self) -> dict[str, object]:
         """Safe-to-log projection: trusted and gateway-computed fields only."""
@@ -220,6 +233,10 @@ class ResponseMetadata:
             "reserved_tokens": self.reserved_tokens,
             "usage_reconciled": self.usage_reconciled,
             "cost": str(self.cost),
+            "input_count_dispatched": self.input_count_dispatched,
+            "inference_dispatched": self.inference_dispatched,
+            "estimated_cost_microusd": self.estimated_cost_microusd,
+            "counted_input_tokens": self.counted_input_tokens,
         }
 
 
@@ -606,6 +623,7 @@ class RawModelResponse:
     returned_model: str | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    pricing_verified: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -645,3 +663,29 @@ class ModelAdapter(Protocol):
     def capabilities(self) -> ModelCapabilities: ...
 
     def generate(self, request: ModelRequest) -> Awaitable[RawModelResponse]: ...
+
+
+class PreparedModelCall(Protocol):
+    """One payload and its provider-specific accounting policy."""
+
+    @property
+    def max_input_tokens(self) -> int: ...
+
+    @property
+    def max_cost_microusd(self) -> int: ...
+
+    def estimate_cost(self, input_tokens: int, output_tokens: int) -> int: ...
+
+    def count_input(self) -> Awaitable[int]: ...
+
+    def generate(self) -> Awaitable[RawModelResponse]: ...
+
+
+@runtime_checkable
+class CountedModelAdapter(Protocol):
+    """Provider port for adapters with exact pre-inference input counting."""
+
+    @property
+    def capabilities(self) -> ModelCapabilities: ...
+
+    def prepare(self, request: ModelRequest) -> PreparedModelCall: ...
