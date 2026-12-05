@@ -83,3 +83,11 @@ Identity and authorization (M1-04) — foundation only, no protected business ro
 Known pre-deployment limits: single local owner role (separate least-privilege migration and runtime roles not implemented), readiness does not check schema/migration state, and Windows needs the selector event loop noted above.
 
 Troubleshooting: readiness 503 with a running container usually means a wrong password or port in `.env`, or the Windows event-loop issue above. `docker compose ps` shows container health (`pg_isready`), which is not the same as the application's authenticated check.
+
+
+### Opt-in model provider smoke
+
+M3-03 adds an isolated OpenAI Responses adapter for the pinned GPT-5.4 mini
+snapshot. The application and CI still run without live model traffic. See the
+[model provider contract](docs/contracts/MODEL-PROVIDER-CONTRACT.md#m3-03-openai-responses)
+for supported modes, approval and usage evidence.

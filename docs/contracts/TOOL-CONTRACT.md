@@ -89,7 +89,7 @@ Return typed result with status, result reference, error code, retryability, obs
 ### Review 6197392143 corrections (result resource bound)
 - The preflight walks the handler output iteratively and stops at the first violation:
   - A `dict` or `list` is rejected before any child is enqueued when its width exceeds the remaining node allowance (4096 nodes in total).
-  - Every key and string value is charged against one aggregate budget of 64 KiB of UTF-8, with quotes, brackets and separators; its character length is checked against the remaining budget before it is encoded. The budget is a lower bound of the canonical size.
+  - Every key and string value is charged against one aggregate budget of 64 KiB of UTF-8, with quotes, brackets and separators; its character length is checked against the remaining budget before it is encoded. The budget is a conservative accounting heuristic that can reject some near-limit payloads. The exact canonical JSON check determines the authoritative serialized size.
   - Integers are at most 128 bits, so no huge integer is converted to text. The largest valid catalogue value, a velocity total of 14 BIGINT rows (67 bits), stays inside the bound.
 - After the preflight, the raw canonical JSON (stdlib `json`, `allow_nan=False`) must be at most 64 KiB before Pydantic validation runs. The final validated canonical output keeps its own 64 KiB limit.
 - Limit: this boundary only bounds the work the dispatcher does on the output. Memory the handler allocates and synchronous CPU work inside the handler happen before the boundary and cannot be preempted by it or by the deadline.

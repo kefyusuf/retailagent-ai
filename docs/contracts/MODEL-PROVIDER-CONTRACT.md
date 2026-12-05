@@ -85,3 +85,73 @@ Benchmark same versioned dataset, prompts, tool schemas, seed where supported, a
   `provider_request_id` and `returned_model` are untrusted provider values. They appear only on successful results, are hidden from `repr` and are excluded from `log_fields()`.
   - Cost is `zero_offline` for offline adapters and `unknown` otherwise. There is no price catalogue and no shared ledger.
 - Deferred to M3-03 (owner gate): a live provider adapter, a real tokenizer, provider limits and the cost policy.
+
+## M3-03 OpenAI Responses
+
+The offline-verified integration uses the OpenAI Python SDK 3.64.0 and the
+snapshot `gpt-5.4-mini-2026-03-17`. The API/application composition still uses
+its existing paths. The independent `ModelAdapter` port remains available
+for scripted generation. `CountedModelAdapter` extends the provider boundary
+with a prepared count-and-generate operation for real providers that offer an
+input count. Provider-specific SDK types, schemas and rates stay in the
+adapter. Future adapters need their own scope, policy and contract evidence.
+
+- The same prepared input, tool/schema definitions, model, nonparallel tool
+  setting, reasoning effort and truncation policy go to both endpoints.
+  Create adds the output cap, default service tier, and
+  `store=false`, `background=false` and `stream=false`. API credentials
+  are injected explicitly. Composition fixes the endpoint, ignores ambient
+  proxies and disables redirects, automatic retries and SDK request logging.
+  An explicit request-level egress approval is required before token counting.
+- One provider count precedes at most one inference attempt. Both phases and
+  local validation share a cooperative absolute deadline. The gateway checks
+  counted input, total token budget and reserved cost before inference. It
+  reconciles reported usage after inference and records separate attempt flags.
+  Unknown usage or a tier mismatch cannot produce a successful result.
+- The smoke policy allows at most 4,000 counted input tokens, 512 output
+  tokens and 30 seconds per logical call. At standard published rates of
+  USD 0.75 input and USD 4.50 output per million tokens, the conservative
+  per-call estimate is at most 5,304 microdollars. Cached input is priced at
+  the full input rate. Usage-derived estimates are distinct from actual bills.
+- Text, strict structured output and one ordinary function request are
+  supported. The gateway checks returned JSON against the local schema and
+  validates the offered name and call ID. The adapter checks the provider
+  output shape, exact model and standard tier. The provider-side dialect
+  rejects optional omitted fields and defaults. String `const` uses an
+  equivalent one-value `enum`. For the two catalogue patterns whose ASCII
+  patterns already encode their full length bounds, the wire schema omits
+  the redundant length keywords. The local validation remains in force.
+- Tool-result messages require a paired assistant function-call history that
+  the v1 contract lacks. The adapter rejects them before egress. Resolve the
+  stateless history contract before the M5 agent loop. No tool is executed by
+  the adapter or the smoke command.
+- The HTTP response reader caps accepted identity-encoded provider bodies at
+  256 KiB. Count/call phases, validated token usage, and safe local correlation
+  IDs may be logged. Content, provider errors, credentials and remote IDs are
+  outside the telemetry projection. Process-level debug logging for the
+  SDK request logger is disabled when the adapter is constructed. The cap
+  bounds application parsing, with no claim about transport allocations.
+- Use synthetic data only. `store=false` is distinct from Zero Data Retention.
+  Standard OpenAI abuse-monitoring retention may apply. Live model access,
+  wire compatibility with the service and account-tier behavior still need
+  an explicitly authorized smoke.
+
+After explicit owner authorization for a live session, recheck the published
+model/tier rates and use a dedicated project credential supplied through
+`RETAILAGENT_OPENAI_SMOKE_API_KEY` in the process environment. The following
+command initiates one serial session with up to three count and inference
+attempts. It stops at the first error or fixture mismatch. It emits redacted
+metadata and has no automatic reruns.
+
+```shell
+uv run --locked python -m retailagent.models.providers.openai_smoke --approve-synthetic-egress-and-standard-retention --budget-microusd 100000
+```
+
+Official references checked 2026-12-05:
+[SDK 3.64.0](https://pypi.org/project/openai/3.64.0/),
+[snapshot and standard pricing](https://developers.openai.com/api/docs/models/gpt-5.4-mini),
+[Responses create and service tier](https://developers.openai.com/api/reference/resources/responses/methods/create),
+[input token count](https://developers.openai.com/api/reference/python/resources/responses/subresources/input_tokens/methods/count),
+[strict schema dialect](https://developers.openai.com/api/docs/guides/structured-outputs#supported-schemas),
+[function calling](https://developers.openai.com/api/docs/guides/function-calling),
+and [provider data controls](https://developers.openai.com/api/docs/guides/your-data).
