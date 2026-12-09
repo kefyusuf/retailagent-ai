@@ -76,17 +76,24 @@ TRIGGERS = [
     """
     CREATE FUNCTION policy_guard_version() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN
-        IF OLD.status = 'published' THEN
+        IF TG_OP <> 'INSERT' AND OLD.status = 'published' THEN
             RAISE EXCEPTION 'published policy version is immutable' USING ERRCODE = '55000';
         END IF;
         IF TG_OP = 'DELETE' THEN
             RETURN OLD;
         END IF;
+        IF NEW.status = 'published' AND (
+            TG_OP = 'INSERT'
+            OR current_setting('retailagent.policy_publish', true) IS DISTINCT FROM 'validated'
+        ) THEN
+            RAISE EXCEPTION 'policy publication requires validation' USING ERRCODE = '55000';
+        END IF;
         RETURN NEW;
     END;
     $$""",
     """
-    CREATE TRIGGER policy_version_immutable BEFORE UPDATE OR DELETE ON policy_document_version
+    CREATE TRIGGER policy_version_immutable
+        BEFORE INSERT OR UPDATE OR DELETE ON policy_document_version
         FOR EACH ROW EXECUTE FUNCTION policy_guard_version()""",
     """
     CREATE FUNCTION policy_guard_version_child() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -95,27 +102,39 @@ TRIGGERS = [
         old_version bigint;
         new_document text;
         new_version bigint;
+        parent_key record;
         parent_status text;
     BEGIN
-        IF TG_OP <> 'INSERT' THEN
+        IF TG_OP = 'INSERT' THEN
+            old_document := NEW.document_id;
+            old_version := NEW.version;
+        ELSE
             old_document := OLD.document_id;
             old_version := OLD.version;
         END IF;
-        IF TG_OP <> 'DELETE' THEN
+        IF TG_OP = 'DELETE' THEN
+            new_document := OLD.document_id;
+            new_version := OLD.version;
+        ELSE
             new_document := NEW.document_id;
             new_version := NEW.version;
         END IF;
 
         -- Serialize draft child writes with the service's publication lock.
         -- A key-changing UPDATE must check both versions.
-        FOR parent_status IN
-            SELECT status FROM policy_document_version
-            WHERE (document_id, version) IN ((old_document, old_version),
-                                             (new_document, new_version))
+        FOR parent_key IN
+            SELECT DISTINCT document_id, version
+            FROM (VALUES (old_document, old_version), (new_document, new_version))
+                AS parents (document_id, version)
             ORDER BY document_id, version
-            FOR UPDATE
         LOOP
-            IF parent_status = 'published' THEN
+            SELECT status INTO parent_status FROM policy_document_version
+            WHERE (document_id, version) = (parent_key.document_id, parent_key.version)
+            FOR UPDATE;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'policy version is not visible for locking' USING ERRCODE = '55000';
+            END IF;
+            IF parent_status IS DISTINCT FROM 'draft' THEN
                 RAISE EXCEPTION 'published policy version is immutable' USING ERRCODE = '55000';
             END IF;
         END LOOP;
@@ -132,22 +151,44 @@ TRIGGERS = [
     """
     CREATE TRIGGER policy_chunk_immutable BEFORE INSERT OR UPDATE OR DELETE ON policy_chunk
         FOR EACH ROW EXECUTE FUNCTION policy_guard_version_child()""",
+    """
+    CREATE FUNCTION policy_guard_truncate() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        -- A transaction snapshot can miss a publication committed before TRUNCATE.
+        IF current_setting('transaction_isolation') IN ('repeatable read', 'serializable') THEN
+            RAISE EXCEPTION 'policy truncation requires a fresh snapshot' USING ERRCODE = '55000';
+        END IF;
+        IF EXISTS (SELECT 1 FROM policy_document_version WHERE status = 'published') THEN
+            RAISE EXCEPTION 'published policy data cannot be truncated' USING ERRCODE = '55000';
+        END IF;
+        RETURN NULL;
+    END;
+    $$""",
 ]
+
+POLICY_TABLES = (
+    "policy_chunk",
+    "policy_version_scope",
+    "policy_document_version",
+    "policy_document",
+)
 
 
 def upgrade() -> None:
     for statement in (*TABLES, *TRIGGERS):
         op.execute(statement)
+    for table in POLICY_TABLES:
+        op.execute(
+            f"CREATE TRIGGER policy_no_truncate BEFORE TRUNCATE ON {table} "
+            "FOR EACH STATEMENT EXECUTE FUNCTION policy_guard_truncate()"
+        )
 
 
 def downgrade() -> None:
-    for table in (
-        "policy_chunk",
-        "policy_version_scope",
-        "policy_document_version",
-        "policy_document",
-    ):
+    for table in POLICY_TABLES:
         op.execute(f"DROP TABLE {table}")
+    # The earlier, unreleased revision did not create this function.
+    op.execute("DROP FUNCTION IF EXISTS policy_guard_truncate()")
     for function in (
         "policy_guard_version_child",
         "policy_guard_version",

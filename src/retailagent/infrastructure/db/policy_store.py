@@ -175,6 +175,9 @@ class PolicyStore:
                 [PolicyChunk(*chunk) for chunk in chunks], row.source_sha256
             )
             await conn.execute(
+                text("SET LOCAL retailagent.policy_publish = 'validated'")
+            )
+            await conn.execute(
                 text(
                     "UPDATE policy_document_version SET status = 'published',"
                     " published_at = statement_timestamp()"

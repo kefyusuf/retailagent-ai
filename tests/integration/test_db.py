@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -29,7 +30,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import URL, create_engine, text
+from sqlalchemy import URL, Connection, create_engine, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from retailagent.api.app import create_app
@@ -770,13 +771,11 @@ def test_outage_and_recovery_without_restart(migrated: OwnedTarget) -> None:
 # fresh async engine per task and asyncio events as barriers; committed state
 # is always read back through a separate synchronous connection.
 
-ERP_TABLES = (
+ERP_DEPENDENT_TABLES = (
     "erp_transfer_receipt_line, erp_transfer_receipt, erp_route, erp_current_policy, "
-    "erp_policy_region_pair, erp_transfer_policy, erp_daily_sales, erp_inventory, "
-    "erp_location"
+    "erp_policy_region_pair, erp_transfer_policy, erp_daily_sales, erp_inventory"
 )
-# The owned test database also has a policy scope FK to erp_location.
-RESET_TABLES = f"policy_version_scope, {ERP_TABLES}"
+ERP_TABLES = f"{ERP_DEPENDENT_TABLES}, erp_location"
 ERP_AS_OF = date(2026, 3, 15)
 ERP_T0 = datetime(2026, 3, 15, 6, 0, tzinfo=UTC)
 ERP_T1 = ERP_T0 + timedelta(hours=1)
@@ -793,6 +792,17 @@ def _run[T](coro: Coroutine[Any, Any, T]) -> T:
 
 def _sync_engine(target: OwnedTarget) -> Any:
     return create_engine(target.url, isolation_level="SERIALIZABLE")
+
+
+def _clear_erp(conn: Connection) -> None:
+    conn.execute(text(f"TRUNCATE {ERP_DEPENDENT_TABLES} RESTART IDENTITY"))
+    conn.execute(
+        text(
+            "DELETE FROM erp_location AS location WHERE NOT EXISTS"
+            " (SELECT 1 FROM policy_version_scope AS scope"
+            " WHERE scope.location_id = location.location_id)"
+        )
+    )
 
 
 def _seed(target: OwnedTarget, **overrides: Any) -> None:
@@ -820,7 +830,7 @@ def _seed(target: OwnedTarget, **overrides: Any) -> None:
     engine = _sync_engine(target)
     try:
         with engine.begin() as conn:
-            conn.execute(text(f"TRUNCATE {RESET_TABLES} RESTART IDENTITY"))
+            _clear_erp(conn)
             conn.execute(
                 text("INSERT INTO erp_location VALUES (:l, :r)"),
                 [
@@ -2131,7 +2141,12 @@ def _load_synthetic(
 def _reset_owned_erp(target: OwnedTarget) -> None:
     """Existing test-only reset, limited to the verified owned fixture."""
     verify_running(_docker, target)
-    _sql(target, f"TRUNCATE {RESET_TABLES} RESTART IDENTITY")
+    engine = _sync_engine(target)
+    try:
+        with engine.begin() as conn:
+            _clear_erp(conn)
+    finally:
+        engine.dispose()
 
 
 def _table_counts(target: OwnedTarget) -> dict[str, int]:
@@ -2792,6 +2807,183 @@ def _policy_reader(location: str) -> tuple[Identity, Grant]:
         ),
         Grant(frozenset({Permission("policy:read")}), frozenset({location})),
     )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "insert_child",
+    [
+        "INSERT INTO policy_version_scope VALUES (:doc, 1, :south)",
+        "INSERT INTO policy_chunk VALUES (:doc, 1, 1, 4, 5, 'x', repeat('0', 64))",
+    ],
+    ids=["scope", "chunk"],
+)
+def test_policy_child_insert_requires_visible_draft_during_publish(
+    migrated: OwnedTarget,
+    policy_locations: tuple[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    insert_child: str,
+) -> None:
+    from retailagent.domain.policy_documents import PolicyVersion
+    from retailagent.infrastructure.db import policy_store
+
+    async def exercise(engine: Any) -> None:
+        north, south = policy_locations
+        day = date(2026, 1, 1)
+        store = policy_store.PolicyStore(engine)
+        async with engine.begin() as publisher:
+            # Create and publish in one uncommitted transaction so the other
+            # session cannot see the parent when its child trigger runs.
+            @asynccontextmanager
+            async def publication_transaction(_engine: Any) -> Any:
+                yield publisher
+
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    policy_store, "_write_transaction", publication_transaction
+                )
+                await store.create_draft(
+                    PolicyVersion(north, "en", 1, "Policy", day), b"Text", [north]
+                )
+                await store.publish(north, 1)
+
+            with pytest.raises(DBAPIError) as caught:
+                async with engine.begin() as writer:
+                    await writer.execute(text("SET LOCAL statement_timeout = '2s'"))
+                    await writer.execute(
+                        text(insert_child), {"doc": north, "south": south}
+                    )
+            assert caught.value.orig.sqlstate == "55000"
+
+        identity, grant = _policy_reader(north)
+        chunks = await store.current_policy_chunks(identity, grant, north, day, "en")
+        assert [chunk.text for chunk in chunks] == ["Text"]
+
+    _run(_with_engine(migrated, exercise))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "INSERT INTO policy_document_version "
+        "(document_id, version, title, effective_from, source_sha256, status, published_at) "
+        "VALUES (:doc, 2, 'Policy', '2026-01-01', repeat('0', 64), "
+        "'published', statement_timestamp())",
+        "UPDATE policy_document_version SET status = 'published', "
+        "published_at = statement_timestamp() WHERE document_id = :doc AND version = 1",
+    ],
+    ids=["published-insert", "corrupt-draft-update"],
+)
+def test_policy_direct_dml_cannot_publish(
+    migrated: OwnedTarget, policy_locations: tuple[str, str], statement: str
+) -> None:
+    from retailagent.domain.policy_documents import PolicyVersion
+    from retailagent.infrastructure.db.policy_store import PolicyStore
+
+    async def exercise(engine: Any) -> None:
+        north, _ = policy_locations
+        await PolicyStore(engine).create_draft(
+            PolicyVersion(north, "en", 1, "Policy", date(2026, 1, 1)), b"Text", []
+        )
+        with pytest.raises(DBAPIError) as caught:
+            async with engine.begin() as conn:
+                await conn.execute(text(statement), {"doc": north})
+        assert caught.value.orig.sqlstate == "55000"
+
+    _run(_with_engine(migrated, exercise))
+    assert _sql(
+        migrated,
+        "SELECT version, status FROM policy_document_version WHERE document_id = :doc",
+        doc=policy_locations[0],
+    ) == [(1, "draft")]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "table",
+    [
+        "policy_document CASCADE",
+        "policy_document_version CASCADE",
+        "policy_version_scope",
+        "policy_chunk",
+    ],
+)
+def test_policy_truncate_rejects_published_data(
+    migrated: OwnedTarget, policy_locations: tuple[str, str], table: str
+) -> None:
+    from retailagent.domain.policy_documents import PolicyVersion
+    from retailagent.infrastructure.db.policy_store import PolicyStore
+
+    async def exercise(engine: Any) -> None:
+        north, _ = policy_locations
+        day = date(2026, 1, 1)
+        identity, grant = _policy_reader(north)
+        store = PolicyStore(engine)
+        await store.create_draft(
+            PolicyVersion(north, "en", 1, "Policy", day), b"Text", [north]
+        )
+        await store.publish(north, 1)
+        with pytest.raises(DBAPIError) as caught:
+            async with engine.begin() as conn:
+                await conn.execute(text(f"TRUNCATE {table}"))
+                await conn.rollback()
+        assert caught.value.orig.sqlstate == "55000"
+        chunks = await store.current_policy_chunks(identity, grant, north, day, "en")
+        assert [chunk.text for chunk in chunks] == ["Text"]
+
+    _run(_with_engine(migrated, exercise))
+
+
+@pytest.mark.integration
+def test_policy_truncate_rejects_stale_snapshot(
+    migrated: OwnedTarget, policy_locations: tuple[str, str]
+) -> None:
+    from retailagent.domain.policy_documents import PolicyVersion
+    from retailagent.infrastructure.db.policy_store import PolicyStore
+
+    async def exercise(engine: Any) -> None:
+        north, _ = policy_locations
+        day = date(2026, 1, 1)
+        store = PolicyStore(engine)
+        await store.create_draft(
+            PolicyVersion(north, "en", 1, "Policy", day), b"Text", [north]
+        )
+        with pytest.raises(DBAPIError) as caught:
+            async with engine.connect() as stale:
+                await stale.execution_options(isolation_level="REPEATABLE READ")
+                await stale.execute(text("SELECT 1"))
+                await store.publish(north, 1)
+                await stale.execute(text("TRUNCATE policy_version_scope"))
+        assert caught.value.orig.sqlstate == "55000"
+
+    _run(_with_engine(migrated, exercise))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("reset", [_reset_owned_erp, _seed], ids=["reset", "seed"])
+def test_erp_reset_preserves_published_scope(
+    migrated: OwnedTarget,
+    policy_locations: tuple[str, str],
+    reset: Callable[[OwnedTarget], None],
+) -> None:
+    from retailagent.domain.policy_documents import PolicyVersion
+    from retailagent.infrastructure.db.policy_store import PolicyStore
+
+    async def exercise(engine: Any) -> None:
+        north, _ = policy_locations
+        day = date(2026, 1, 1)
+        identity, grant = _policy_reader(north)
+        store = PolicyStore(engine)
+        await store.create_draft(
+            PolicyVersion(north, "en", 1, "Policy", day), b"Text", [north]
+        )
+        await store.publish(north, 1)
+        reset(migrated)
+        chunks = await store.current_policy_chunks(identity, grant, north, day, "en")
+        assert [chunk.text for chunk in chunks] == ["Text"]
+
+    _run(_with_engine(migrated, exercise))
 
 
 @pytest.mark.integration
