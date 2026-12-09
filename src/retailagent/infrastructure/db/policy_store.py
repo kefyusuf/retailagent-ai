@@ -5,16 +5,14 @@ from contextlib import asynccontextmanager
 from datetime import date
 
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from retailagent.domain.policy_documents import (
-    PolicyChunk,
     PolicyCitation,
     PolicyValidationError,
     PolicyVersion,
     prepare_source,
-    validate_chunks,
     validate_locale,
 )
 from retailagent.infrastructure.db.erp_simulator import (
@@ -127,64 +125,21 @@ class PolicyStore:
             raise
 
     async def publish(self, document_id: str, version: int) -> None:
-        key = {"doc": document_id, "version": version}
-        async with _write_transaction(self._engine) as conn:
-            row = (
+        try:
+            async with _write_transaction(self._engine) as conn:
                 await conn.execute(
-                    text(
-                        "SELECT d.locale, v.title, v.effective_from, v.effective_to,"
-                        " v.source_sha256, v.status"
-                        " FROM policy_document_version AS v"
-                        " JOIN policy_document AS d USING (document_id)"
-                        " WHERE v.document_id = :doc AND v.version = :version FOR UPDATE OF v"
-                    ),
-                    key,
+                    text("SELECT public.policy_publish_version(:doc, :version)"),
+                    {"doc": document_id, "version": version},
                 )
-            ).one_or_none()
-            if row is None or row.status != "draft":
-                raise PolicyValidationError("policy version is not a draft")
-
-            PolicyVersion(
-                document_id,
-                row.locale,
-                version,
-                row.title,
-                row.effective_from,
-                row.effective_to,
-            )
-            has_scope = await conn.scalar(
-                text(
-                    "SELECT EXISTS (SELECT 1 FROM policy_version_scope"
-                    " WHERE document_id = :doc AND version = :version)"
-                ),
-                key,
-            )
-            if not has_scope:
+        except DBAPIError as exc:
+            if getattr(exc.orig, "sqlstate", None) == "22023":
+                message = getattr(
+                    getattr(exc.orig, "diag", None), "message_primary", None
+                )
                 raise PolicyValidationError(
-                    "a policy requires at least one scope location"
-                )
-            chunks = await conn.execute(
-                text(
-                    "SELECT ordinal, start_offset, end_offset, text, text_sha256"
-                    " FROM policy_chunk WHERE document_id = :doc AND version = :version"
-                    " ORDER BY ordinal"
-                ),
-                key,
-            )
-            validate_chunks(
-                [PolicyChunk(*chunk) for chunk in chunks], row.source_sha256
-            )
-            await conn.execute(
-                text("SET LOCAL retailagent.policy_publish = 'validated'")
-            )
-            await conn.execute(
-                text(
-                    "UPDATE policy_document_version SET status = 'published',"
-                    " published_at = statement_timestamp()"
-                    " WHERE document_id = :doc AND version = :version"
-                ),
-                key,
-            )
+                    message or "invalid policy version"
+                ) from exc
+            raise
 
     async def current_policy_chunks(
         self,

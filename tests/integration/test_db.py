@@ -2900,6 +2900,114 @@ def test_policy_direct_dml_cannot_publish(
 
 
 @pytest.mark.integration
+def test_policy_draft_writer_cannot_publish_with_legacy_setting(
+    migrated: OwnedTarget, policy_locations: tuple[str, str]
+) -> None:
+    from retailagent.domain.policy_documents import PolicyVersion
+    from retailagent.infrastructure.db.policy_store import PolicyStore
+
+    async def exercise(engine: Any) -> None:
+        north, _ = policy_locations
+        await PolicyStore(engine).create_draft(
+            PolicyVersion(north, "en", 1, "Policy", date(2026, 1, 1)), b"Text", []
+        )
+        async with engine.begin() as conn:
+            await conn.execute(text("CREATE ROLE policy_test_draft_writer"))
+            await conn.execute(
+                text(
+                    "GRANT SELECT, UPDATE ON public.policy_document_version "
+                    "TO policy_test_draft_writer"
+                )
+            )
+            await conn.execute(text("SET LOCAL ROLE policy_test_draft_writer"))
+            params = {"doc": north}
+            assert (
+                await conn.scalar(
+                    text(
+                        "UPDATE public.policy_document_version SET title = 'Edited draft' "
+                        "WHERE document_id = :doc RETURNING status"
+                    ),
+                    params,
+                )
+                == "draft"
+            )
+            await conn.execute(
+                text("SET LOCAL retailagent.policy_publish = 'validated'")
+            )
+            with pytest.raises(DBAPIError) as caught:
+                async with conn.begin_nested():
+                    await conn.execute(
+                        text(
+                            "UPDATE public.policy_document_version SET status = 'published', "
+                            "published_at = statement_timestamp() WHERE document_id = :doc"
+                        ),
+                        params,
+                    )
+            assert caught.value.orig.sqlstate == "55000"
+
+            with pytest.raises(DBAPIError) as caught:
+                async with conn.begin_nested():
+                    await conn.execute(
+                        text("SELECT public.policy_publish_version(:doc, 1)"), params
+                    )
+            assert caught.value.orig.sqlstate == "42501"
+            await conn.rollback()
+
+    _run(_with_engine(migrated, exercise))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "DELETE FROM public.policy_version_scope WHERE document_id = :doc",
+        "DELETE FROM public.policy_chunk WHERE document_id = :doc",
+        "TRUNCATE public.policy_version_scope",
+        "TRUNCATE public.policy_chunk",
+    ],
+    ids=["scope-delete", "chunk-delete", "scope-truncate", "chunk-truncate"],
+)
+def test_policy_child_guards_ignore_temp_shadow(
+    migrated: OwnedTarget, policy_locations: tuple[str, str], statement: str
+) -> None:
+    from retailagent.domain.policy_documents import PolicyVersion
+    from retailagent.infrastructure.db.policy_store import PolicyStore
+
+    async def exercise(engine: Any) -> None:
+        north, _ = policy_locations
+        day = date(2026, 1, 1)
+        store = PolicyStore(engine)
+        await store.create_draft(
+            PolicyVersion(north, "en", 1, "Policy", day), b"Text", [north]
+        )
+        await store.publish(north, 1)
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "CREATE TEMP TABLE policy_document_version "
+                    "(document_id text, version bigint, status text) ON COMMIT DROP"
+                )
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO pg_temp.policy_document_version VALUES (:doc, 1, 'draft')"
+                ),
+                {"doc": north},
+            )
+            await conn.execute(text("SET LOCAL search_path = pg_temp, public"))
+            with pytest.raises(DBAPIError) as caught:
+                async with conn.begin_nested():
+                    await conn.execute(text(statement), {"doc": north})
+            assert caught.value.orig.sqlstate == "55000"
+
+        identity, grant = _policy_reader(north)
+        chunks = await store.current_policy_chunks(identity, grant, north, day, "en")
+        assert [chunk.text for chunk in chunks] == ["Text"]
+
+    _run(_with_engine(migrated, exercise))
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "table",
     [
