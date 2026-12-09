@@ -3041,6 +3041,7 @@ def test_policy_child_guards_ignore_temp_shadow(
         "policy_document_version CASCADE",
         "policy_version_scope",
         "policy_chunk",
+        "policy_version_closure",
     ],
 )
 def test_policy_truncate_rejects_published_data(
@@ -3166,8 +3167,16 @@ def test_policy_dates_draft_and_transition(
                         ),
                         {"doc": document},
                     )
-                    == boundary
+                    is None
                 )
+                closures = await conn.execute(
+                    text(
+                        "SELECT version, closed_from FROM policy_version_closure "
+                        "WHERE document_id = :doc"
+                    ),
+                    {"doc": document},
+                )
+                assert closures.all() == [(1, boundary)]
             assert [
                 (chunk.version, chunk.text)
                 for chunk in await store.current_policy_chunks(
@@ -3232,6 +3241,10 @@ def test_policy_publish_rejects_invalid_transition(
                 {"doc": north},
             )
             assert rows.all() == [("published", old_end), ("draft", new_end)]
+            assert (
+                await conn.scalar(text("SELECT count(*) FROM policy_version_closure"))
+                == 0
+            )
 
     _run(_with_engine(migrated, exercise))
 
@@ -3281,16 +3294,23 @@ def test_policy_concurrent_publications_serialize(
         async with engine.connect() as conn:
             rows = await conn.execute(
                 text(
-                    "SELECT version, effective_to FROM policy_document_version "
-                    "WHERE document_id = :doc AND status = 'published' ORDER BY version"
+                    "SELECT version, closed_from FROM policy_version_closure "
+                    "WHERE document_id = :doc ORDER BY version"
                 ),
                 {"doc": north},
             )
-            assert rows.all() == [
-                (1, date(2026, 2, 1)),
-                (2, date(2026, 3, 1)),
-                (3, None),
-            ]
+            assert rows.all() == [(1, date(2026, 2, 1)), (2, date(2026, 3, 1))]
+            assert (
+                await conn.scalar(
+                    text(
+                        "SELECT count(*) FROM policy_document_version "
+                        "WHERE document_id = :doc AND status = 'published' "
+                        "AND effective_to IS NULL"
+                    ),
+                    {"doc": north},
+                )
+                == 3
+            )
 
     _run(_with_engine(migrated, exercise))
 
@@ -3333,6 +3353,7 @@ def test_policy_publication_freezes_version_scope_chunks_and_locale(
                 "DELETE FROM policy_version_scope WHERE document_id = :doc AND version = 1",
                 "UPDATE policy_version_scope SET version = 1 WHERE document_id = :doc AND version = 2",
                 "INSERT INTO policy_version_scope (document_id, version, location_id) VALUES (:doc, 1, :south)",
+                "INSERT INTO policy_version_closure VALUES (:doc, 1, DATE '2026-02-01')",
             )
             for statement in statements:
                 with pytest.raises(DBAPIError) as caught:
@@ -3461,3 +3482,43 @@ def test_fixture_ingestion_returns_scoped_citations(
             await engine.dispose()
 
     _run(exercise())
+
+
+@pytest.mark.integration
+def test_policy_closure_is_append_only(
+    migrated: OwnedTarget, policy_locations: tuple[str, str]
+) -> None:
+    from retailagent.domain.policy_documents import PolicyVersion
+    from retailagent.infrastructure.db.policy_store import PolicyStore
+
+    async def exercise(engine: Any) -> None:
+        north, _ = policy_locations
+        store = PolicyStore(engine)
+        boundary = date(2026, 2, 1)
+        for version, start in ((1, date(2026, 1, 1)), (2, boundary)):
+            await store.create_draft(
+                PolicyVersion(north, "en", version, "Policy", start),
+                b"Policy",
+                [north],
+            )
+        await store.publish(north, 1)
+        await store.publish(north, 2)
+        before = "SELECT document_id, version, closed_from FROM policy_version_closure"
+        for statement in (
+            "UPDATE policy_version_closure SET closed_from = DATE '2026-03-01' "
+            "WHERE document_id = :doc",
+            "DELETE FROM policy_version_closure WHERE document_id = :doc",
+            "TRUNCATE policy_version_closure",
+            "INSERT INTO policy_version_closure VALUES (:doc, 2, DATE '2026-03-01')",
+            "UPDATE policy_document_version SET effective_to = DATE '2026-02-01' "
+            "WHERE document_id = :doc AND version = 1",
+        ):
+            with pytest.raises(DBAPIError) as caught:
+                async with engine.begin() as conn:
+                    await conn.execute(text(statement), {"doc": north})
+            assert caught.value.orig.sqlstate == "55000", statement
+        async with engine.connect() as conn:
+            rows = (await conn.execute(text(before))).all()
+        assert rows == [(north, 1, boundary)]
+
+    _run(_with_engine(migrated, exercise))

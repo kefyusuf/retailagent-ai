@@ -67,6 +67,16 @@ TABLES = [
         PRIMARY KEY (document_id, version)
     )""",
     "REVOKE ALL ON TABLE public.policy_publication_guard FROM PUBLIC",
+    """
+    CREATE TABLE public.policy_version_closure (
+        document_id text NOT NULL,
+        version bigint NOT NULL,
+        closed_from date NOT NULL
+            CHECK (closed_from BETWEEN DATE '0001-01-02' AND DATE '9999-12-31'),
+        FOREIGN KEY (document_id, version)
+            REFERENCES public.policy_document_version (document_id, version),
+        PRIMARY KEY (document_id, version)
+    )""",
 ]
 
 PUBLICATION = [
@@ -150,11 +160,15 @@ PUBLICATION = [
         END IF;
 
         FOR published IN
-            SELECT version, effective_from, effective_to
-            FROM public.policy_document_version
-            WHERE document_id = target_document AND status = 'published'
-            ORDER BY version
-            FOR UPDATE
+            SELECT v.version, v.effective_from,
+                   COALESCE(v.effective_to, c.closed_from) AS effective_end,
+                   v.effective_to IS NULL AND c.closed_from IS NULL AS open_ended
+            FROM public.policy_document_version AS v
+            LEFT JOIN public.policy_version_closure AS c
+                ON (c.document_id, c.version) = (v.document_id, v.version)
+            WHERE v.document_id = target_document AND v.status = 'published'
+            ORDER BY v.version
+            FOR UPDATE OF v
         LOOP
             IF published.version < target_version
                 AND draft.effective_from <= published.effective_from
@@ -162,10 +176,10 @@ PUBLICATION = [
                 RAISE EXCEPTION 'policy effective start must follow earlier versions'
                     USING ERRCODE = '22023';
             END IF;
-            IF daterange(published.effective_from, published.effective_to)
+            IF daterange(published.effective_from, published.effective_end)
                 && daterange(draft.effective_from, draft.effective_to)
             THEN
-                IF published.version < target_version AND published.effective_to IS NULL
+                IF published.version < target_version AND published.open_ended
                     AND version_to_close IS NULL
                 THEN
                     version_to_close := published.version;
@@ -175,15 +189,12 @@ PUBLICATION = [
             END IF;
         END LOOP;
 
-        -- These private markers exist only around the validated updates and never commit.
-        IF version_to_close IS NOT NULL THEN
-            INSERT INTO public.policy_publication_guard VALUES (target_document, version_to_close);
-            UPDATE public.policy_document_version SET effective_to = draft.effective_from
-            WHERE (document_id, version) = (target_document, version_to_close);
-            DELETE FROM public.policy_publication_guard
-            WHERE (document_id, version) = (target_document, version_to_close);
-        END IF;
+        -- This private marker exists only around the validated writes and never commits.
         INSERT INTO public.policy_publication_guard VALUES (target_document, target_version);
+        IF version_to_close IS NOT NULL THEN
+            INSERT INTO public.policy_version_closure
+            VALUES (target_document, version_to_close, draft.effective_from);
+        END IF;
         UPDATE public.policy_document_version SET status = 'published',
             published_at = statement_timestamp()
         WHERE (document_id, version) = (target_document, target_version);
@@ -211,20 +222,6 @@ TRIGGERS = [
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
     BEGIN
         IF TG_OP <> 'INSERT' AND OLD.status = 'published' THEN
-            IF TG_OP = 'UPDATE' AND OLD.effective_to IS NULL
-                AND NEW.effective_to > OLD.effective_from
-                AND (NEW.document_id, NEW.version, NEW.title, NEW.effective_from,
-                     NEW.source_sha256, NEW.status, NEW.published_at)
-                    IS NOT DISTINCT FROM
-                    (OLD.document_id, OLD.version, OLD.title, OLD.effective_from,
-                     OLD.source_sha256, OLD.status, OLD.published_at)
-                AND EXISTS (
-                    SELECT 1 FROM public.policy_publication_guard
-                    WHERE (document_id, version) = (OLD.document_id, OLD.version)
-                )
-            THEN
-                RETURN NEW;
-            END IF;
             RAISE EXCEPTION 'published policy version is immutable' USING ERRCODE = '55000';
         END IF;
         IF TG_OP = 'DELETE' THEN
@@ -306,6 +303,36 @@ TRIGGERS = [
     CREATE TRIGGER policy_chunk_immutable BEFORE INSERT OR UPDATE OR DELETE ON public.policy_chunk
         FOR EACH ROW EXECUTE FUNCTION public.policy_guard_version_child()""",
     """
+    CREATE FUNCTION public.policy_guard_closure() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    BEGIN
+        IF TG_OP <> 'INSERT' THEN
+            RAISE EXCEPTION 'policy version closure is append-only' USING ERRCODE = '55000';
+        END IF;
+        -- Only the publication of a later version may close an earlier published version.
+        IF NOT EXISTS (
+            SELECT 1
+            FROM public.policy_publication_guard AS guard
+            JOIN public.policy_document_version AS later
+                ON (later.document_id, later.version) = (guard.document_id, guard.version)
+            JOIN public.policy_document_version AS closed
+                ON (closed.document_id, closed.version) = (NEW.document_id, NEW.version)
+            WHERE guard.document_id = NEW.document_id AND guard.version > NEW.version
+                AND later.status = 'draft' AND later.effective_from = NEW.closed_from
+                AND closed.status = 'published' AND closed.effective_to IS NULL
+                AND closed.effective_from < NEW.closed_from
+        ) THEN
+            RAISE EXCEPTION 'policy version closure requires publication' USING ERRCODE = '55000';
+        END IF;
+        RETURN NEW;
+    END;
+    $$""",
+    "REVOKE ALL ON FUNCTION public.policy_guard_closure() FROM PUBLIC",
+    """
+    CREATE TRIGGER policy_closure_append_only
+        BEFORE INSERT OR UPDATE OR DELETE ON public.policy_version_closure
+        FOR EACH ROW EXECUTE FUNCTION public.policy_guard_closure()""",
+    """
     CREATE FUNCTION public.policy_guard_truncate() RETURNS trigger
     LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
     BEGIN
@@ -322,6 +349,7 @@ TRIGGERS = [
 ]
 
 POLICY_TABLES = (
+    "policy_version_closure",
     "policy_chunk",
     "policy_version_scope",
     "policy_document_version",
@@ -368,6 +396,7 @@ def downgrade() -> None:
     op.execute("DROP TABLE IF EXISTS public.policy_publication_guard")
     op.execute("DROP FUNCTION IF EXISTS public.policy_guard_truncate()")
     for function in (
+        "policy_guard_closure",
         "policy_guard_version_child",
         "policy_guard_version",
         "policy_guard_locale",

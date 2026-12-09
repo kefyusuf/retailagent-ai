@@ -162,9 +162,11 @@ class PolicyStore:
                         FROM policy_version_scope AS s
                         JOIN policy_document_version AS v USING (document_id, version)
                         JOIN policy_document AS d USING (document_id)
+                        LEFT JOIN policy_version_closure AS c USING (document_id, version)
                         WHERE s.location_id = :location AND d.locale = :locale
                           AND v.status = 'published' AND v.effective_from <= :as_of
-                          AND (v.effective_to IS NULL OR :as_of < v.effective_to)
+                          AND (COALESCE(v.effective_to, c.closed_from) IS NULL
+                               OR :as_of < COALESCE(v.effective_to, c.closed_from))
                     )
                     SELECT e.document_id, e.version, e.version_count,
                            c.ordinal, c.start_offset, c.end_offset, c.text, c.text_sha256
