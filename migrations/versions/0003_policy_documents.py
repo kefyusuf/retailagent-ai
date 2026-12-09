@@ -15,13 +15,13 @@ depends_on: str | Sequence[str] | None = None
 
 TABLES = [
     """
-    CREATE TABLE policy_document (
+    CREATE TABLE public.policy_document (
         document_id text PRIMARY KEY CHECK (char_length(document_id) BETWEEN 1 AND 64),
         locale text NOT NULL CHECK (locale IN ('en', 'tr'))
     )""",
     """
-    CREATE TABLE policy_document_version (
-        document_id text NOT NULL REFERENCES policy_document (document_id),
+    CREATE TABLE public.policy_document_version (
+        document_id text NOT NULL REFERENCES public.policy_document (document_id),
         version bigint NOT NULL CHECK (version > 0),
         title text NOT NULL CHECK (btrim(title) <> ''),
         effective_from date NOT NULL,
@@ -33,21 +33,21 @@ TABLES = [
         PRIMARY KEY (document_id, version)
     )""",
     """
-    CREATE TABLE policy_version_scope (
+    CREATE TABLE public.policy_version_scope (
         document_id text NOT NULL,
         version bigint NOT NULL,
         location_id text NOT NULL,
         FOREIGN KEY (document_id, version)
-            REFERENCES policy_document_version (document_id, version),
+            REFERENCES public.policy_document_version (document_id, version),
         CONSTRAINT policy_scope_known_location FOREIGN KEY (location_id)
-            REFERENCES erp_location (location_id),
+            REFERENCES public.erp_location (location_id),
         PRIMARY KEY (document_id, version, location_id)
     )""",
     """
     CREATE INDEX policy_version_scope_by_location
-        ON policy_version_scope (location_id, document_id, version)""",
+        ON public.policy_version_scope (location_id, document_id, version)""",
     """
-    CREATE TABLE policy_chunk (
+    CREATE TABLE public.policy_chunk (
         document_id text NOT NULL,
         version bigint NOT NULL,
         ordinal integer NOT NULL CHECK (ordinal >= 0),
@@ -57,7 +57,7 @@ TABLES = [
         text_sha256 text NOT NULL CHECK (text_sha256 ~ '^[0-9a-f]{64}$'),
         CHECK (end_offset - start_offset = char_length(text)),
         FOREIGN KEY (document_id, version)
-            REFERENCES policy_document_version (document_id, version),
+            REFERENCES public.policy_document_version (document_id, version),
         PRIMARY KEY (document_id, version, ordinal)
     )""",
     """
@@ -75,6 +75,8 @@ PUBLICATION = [
     RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
     DECLARE
         draft public.policy_document_version%ROWTYPE;
+        published record;
+        version_to_close bigint;
         chunk_count bigint;
         contiguous boolean;
         valid_chunk_hashes boolean;
@@ -84,11 +86,19 @@ PUBLICATION = [
             || U&'\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A'
             || U&'\2028\2029\202F\205F\3000';
     BEGIN
-        -- Child writes take this same lock. Validation needs a fresh snapshot after waiting.
+        -- Validation needs a fresh snapshot after waiting for concurrent writes.
         IF current_setting('transaction_isolation') <> 'read committed' THEN
             RAISE EXCEPTION 'policy publication requires read committed isolation'
                 USING ERRCODE = '22023';
         END IF;
+        -- Serialize publishers before locking versions, without blocking FK key-share locks.
+        PERFORM 1 FROM public.policy_document
+        WHERE document_id = target_document
+        FOR NO KEY UPDATE;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'policy version is not a draft' USING ERRCODE = '22023';
+        END IF;
+        -- Draft child writes take this same version lock.
         SELECT * INTO draft FROM public.policy_document_version
         WHERE (document_id, version) = (target_document, target_version)
         FOR UPDATE;
@@ -139,7 +149,40 @@ PUBLICATION = [
             RAISE EXCEPTION 'policy source checksum mismatch' USING ERRCODE = '22023';
         END IF;
 
-        -- This private marker exists only around the validated UPDATE and never commits.
+        FOR published IN
+            SELECT version, effective_from, effective_to
+            FROM public.policy_document_version
+            WHERE document_id = target_document AND status = 'published'
+            ORDER BY version
+            FOR UPDATE
+        LOOP
+            IF published.version < target_version
+                AND draft.effective_from <= published.effective_from
+            THEN
+                RAISE EXCEPTION 'policy effective start must follow earlier versions'
+                    USING ERRCODE = '22023';
+            END IF;
+            IF daterange(published.effective_from, published.effective_to)
+                && daterange(draft.effective_from, draft.effective_to)
+            THEN
+                IF published.version < target_version AND published.effective_to IS NULL
+                    AND version_to_close IS NULL
+                THEN
+                    version_to_close := published.version;
+                ELSE
+                    RAISE EXCEPTION 'policy effective windows overlap' USING ERRCODE = '22023';
+                END IF;
+            END IF;
+        END LOOP;
+
+        -- These private markers exist only around the validated updates and never commit.
+        IF version_to_close IS NOT NULL THEN
+            INSERT INTO public.policy_publication_guard VALUES (target_document, version_to_close);
+            UPDATE public.policy_document_version SET effective_to = draft.effective_from
+            WHERE (document_id, version) = (target_document, version_to_close);
+            DELETE FROM public.policy_publication_guard
+            WHERE (document_id, version) = (target_document, version_to_close);
+        END IF;
         INSERT INTO public.policy_publication_guard VALUES (target_document, target_version);
         UPDATE public.policy_document_version SET status = 'published',
             published_at = statement_timestamp()
@@ -160,7 +203,7 @@ TRIGGERS = [
     END;
     $$""",
     """
-    CREATE TRIGGER policy_document_fixed_locale BEFORE UPDATE OF locale ON policy_document
+    CREATE TRIGGER policy_document_fixed_locale BEFORE UPDATE OF locale ON public.policy_document
         FOR EACH ROW WHEN (OLD.locale IS DISTINCT FROM NEW.locale)
         EXECUTE FUNCTION public.policy_guard_locale()""",
     """
@@ -168,6 +211,20 @@ TRIGGERS = [
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
     BEGIN
         IF TG_OP <> 'INSERT' AND OLD.status = 'published' THEN
+            IF TG_OP = 'UPDATE' AND OLD.effective_to IS NULL
+                AND NEW.effective_to > OLD.effective_from
+                AND (NEW.document_id, NEW.version, NEW.title, NEW.effective_from,
+                     NEW.source_sha256, NEW.status, NEW.published_at)
+                    IS NOT DISTINCT FROM
+                    (OLD.document_id, OLD.version, OLD.title, OLD.effective_from,
+                     OLD.source_sha256, OLD.status, OLD.published_at)
+                AND EXISTS (
+                    SELECT 1 FROM public.policy_publication_guard
+                    WHERE (document_id, version) = (OLD.document_id, OLD.version)
+                )
+            THEN
+                RETURN NEW;
+            END IF;
             RAISE EXCEPTION 'published policy version is immutable' USING ERRCODE = '55000';
         END IF;
         IF TG_OP = 'DELETE' THEN
@@ -188,7 +245,7 @@ TRIGGERS = [
     "REVOKE ALL ON FUNCTION public.policy_guard_version() FROM PUBLIC",
     """
     CREATE TRIGGER policy_version_immutable
-        BEFORE INSERT OR UPDATE OR DELETE ON policy_document_version
+        BEFORE INSERT OR UPDATE OR DELETE ON public.policy_document_version
         FOR EACH ROW EXECUTE FUNCTION public.policy_guard_version()""",
     """
     CREATE FUNCTION public.policy_guard_version_child() RETURNS trigger
@@ -242,10 +299,11 @@ TRIGGERS = [
     END;
     $$""",
     """
-    CREATE TRIGGER policy_scope_immutable BEFORE INSERT OR UPDATE OR DELETE ON policy_version_scope
+    CREATE TRIGGER policy_scope_immutable
+        BEFORE INSERT OR UPDATE OR DELETE ON public.policy_version_scope
         FOR EACH ROW EXECUTE FUNCTION public.policy_guard_version_child()""",
     """
-    CREATE TRIGGER policy_chunk_immutable BEFORE INSERT OR UPDATE OR DELETE ON policy_chunk
+    CREATE TRIGGER policy_chunk_immutable BEFORE INSERT OR UPDATE OR DELETE ON public.policy_chunk
         FOR EACH ROW EXECUTE FUNCTION public.policy_guard_version_child()""",
     """
     CREATE FUNCTION public.policy_guard_truncate() RETURNS trigger
@@ -272,11 +330,32 @@ POLICY_TABLES = (
 
 
 def upgrade() -> None:
+    op.execute(
+        """
+        DO $$
+        BEGIN
+            IF pg_catalog.current_schema() IS DISTINCT FROM 'public' OR (
+                SELECT count(*)
+                FROM pg_catalog.pg_class AS relation
+                JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+                WHERE namespace.nspname = 'public' AND relation.relkind = 'r'
+                    AND relation.relname IN (
+                        'erp_location', 'erp_inventory', 'erp_daily_sales', 'erp_transfer_policy',
+                        'erp_policy_region_pair', 'erp_current_policy', 'erp_route',
+                        'erp_transfer_receipt', 'erp_transfer_receipt_line'
+                    )
+            ) <> 9 THEN
+                RAISE EXCEPTION '0003_policy_documents requires the public schema to be active '
+                    'and all 0002 ERP tables to be in public';
+            END IF;
+        END;
+        $$"""
+    )
     for statement in (*TABLES, *PUBLICATION, *TRIGGERS):
         op.execute(statement)
     for table in POLICY_TABLES:
         op.execute(
-            f"CREATE TRIGGER policy_no_truncate BEFORE TRUNCATE ON {table} "
+            f"CREATE TRIGGER policy_no_truncate BEFORE TRUNCATE ON public.{table} "
             "FOR EACH STATEMENT EXECUTE FUNCTION public.policy_guard_truncate()"
         )
 
@@ -284,7 +363,7 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.execute("DROP FUNCTION IF EXISTS public.policy_publish_version(text, bigint)")
     for table in POLICY_TABLES:
-        op.execute(f"DROP TABLE {table}")
+        op.execute(f"DROP TABLE public.{table}")
     # Earlier, unreleased forms of this revision may lack these objects.
     op.execute("DROP TABLE IF EXISTS public.policy_publication_guard")
     op.execute("DROP FUNCTION IF EXISTS public.policy_guard_truncate()")

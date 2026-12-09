@@ -29,6 +29,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from alembic.config import Config
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
 from sqlalchemy import URL, Connection, create_engine, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -2776,6 +2780,28 @@ def test_sales_tool_distinguishes_unknown_sku_from_missing_history(
 # --- M4-01 versioned policy ingestion and reads -------------------------------
 
 
+@pytest.mark.integration
+def test_policy_migration_requires_public_schema(migrated: OwnedTarget) -> None:
+    config = Config()
+    config.set_main_option("script_location", str(REPO_ROOT / "migrations"))
+    revisions = ScriptDirectory.from_config(config)
+    erp = revisions.get_revision("0002_erp_simulator").module
+    policy = revisions.get_revision(HEAD_REVISION).module
+    engine = create_engine(migrated.url)
+    try:
+        with engine.connect() as conn:
+            with Operations.context(MigrationContext.configure(conn)):
+                policy.downgrade()
+                conn.execute(text("CREATE SCHEMA policy_test_alternate"))
+                conn.execute(text("SET LOCAL search_path = policy_test_alternate"))
+                erp.upgrade()
+                with pytest.raises(DBAPIError, match="requires.*public schema"):
+                    policy.upgrade()
+            conn.rollback()
+    finally:
+        engine.dispose()
+
+
 @pytest.fixture
 def policy_locations(migrated: OwnedTarget) -> tuple[str, str]:
     prefix = secrets.token_hex(8)
@@ -3095,25 +3121,22 @@ def test_erp_reset_preserves_published_scope(
 
 
 @pytest.mark.integration
-def test_policy_dates_draft_and_conflict(
+def test_policy_dates_draft_and_transition(
     migrated: OwnedTarget, policy_locations: tuple[str, str]
 ) -> None:
     from retailagent.domain.policy_documents import PolicyVersion
-    from retailagent.infrastructure.db.policy_store import (
-        PolicyStore,
-        PolicyVersionConflict,
-    )
+    from retailagent.infrastructure.db.policy_store import PolicyStore
 
     async def exercise() -> None:
         engine = _engine(migrated)
         store = PolicyStore(engine)
-        north, south = policy_locations
+        north, _ = policy_locations
         identity, grant = _policy_reader(north)
         document = north
         start, boundary = date(2026, 1, 1), date(2026, 2, 1)
         try:
             await store.create_draft(
-                PolicyVersion(document, "en", 1, "Original", start, boundary),
+                PolicyVersion(document, "en", 1, "Original", start),
                 b"Original",
                 [north],
             )
@@ -3127,51 +3150,149 @@ def test_policy_dates_draft_and_conflict(
                 b"Revision",
                 [north],
             )
-            assert (
-                await store.current_policy_chunks(
-                    identity, grant, north, boundary, "en"
-                )
-                == ()
-            )
-            await store.publish(document, 2)
             assert [
                 chunk.version
                 for chunk in await store.current_policy_chunks(
-                    identity, grant, north, start, "en"
+                    identity, grant, north, boundary, "en"
                 )
             ] == [1]
+            await store.publish(document, 2)
+            async with engine.connect() as conn:
+                assert (
+                    await conn.scalar(
+                        text(
+                            "SELECT effective_to FROM policy_document_version "
+                            "WHERE document_id = :doc AND version = 1"
+                        ),
+                        {"doc": document},
+                    )
+                    == boundary
+                )
             assert [
-                chunk.version
+                (chunk.version, chunk.text)
+                for chunk in await store.current_policy_chunks(
+                    identity, grant, north, boundary - timedelta(days=1), "en"
+                )
+            ] == [(1, "Original")]
+            assert [
+                (chunk.version, chunk.text)
                 for chunk in await store.current_policy_chunks(
                     identity, grant, north, boundary, "en"
                 )
-            ] == [2]
-            await store.create_draft(
-                PolicyVersion(document, "en", 3, "South only", boundary),
-                b"South only",
-                [south],
-            )
-            await store.publish(document, 3)
-            assert [
-                chunk.version
-                for chunk in await store.current_policy_chunks(
-                    identity, grant, north, boundary, "en"
-                )
-            ] == [2]
-            await store.create_draft(
-                PolicyVersion(document, "en", 4, "Conflicting", boundary),
-                b"Overlap",
-                [north],
-            )
-            await store.publish(document, 4)
-            with pytest.raises(PolicyVersionConflict):
-                await store.current_policy_chunks(
-                    identity, grant, north, boundary, "en"
-                )
+            ] == [(2, "Revision")]
         finally:
             await engine.dispose()
 
     _run(exercise())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("old_end", "new_start", "new_end"),
+    [
+        (None, date(2026, 1, 1), None),
+        (None, date(2025, 12, 31), date(2026, 1, 1)),
+        (date(2026, 3, 1), date(2026, 2, 1), None),
+        (date(2026, 3, 1), date(2026, 1, 1), date(2026, 3, 1)),
+    ],
+    ids=["equal-open", "backdated", "closed-overlap", "equal-closed"],
+)
+def test_policy_publish_rejects_invalid_transition(
+    migrated: OwnedTarget,
+    policy_locations: tuple[str, str],
+    old_end: date | None,
+    new_start: date,
+    new_end: date | None,
+) -> None:
+    from retailagent.domain.policy_documents import PolicyValidationError, PolicyVersion
+    from retailagent.infrastructure.db.policy_store import PolicyStore
+
+    async def exercise(engine: Any) -> None:
+        north, south = policy_locations
+        store = PolicyStore(engine)
+        await store.create_draft(
+            PolicyVersion(north, "en", 1, "Original", date(2026, 1, 1), old_end),
+            b"Original",
+            [north],
+        )
+        await store.publish(north, 1)
+        await store.create_draft(
+            PolicyVersion(north, "en", 2, "Revision", new_start, new_end),
+            b"Revision",
+            [south],
+        )
+        with pytest.raises(PolicyValidationError, match="effective"):
+            await store.publish(north, 2)
+        async with engine.connect() as conn:
+            rows = await conn.execute(
+                text(
+                    "SELECT status, effective_to FROM policy_document_version "
+                    "WHERE document_id = :doc ORDER BY version"
+                ),
+                {"doc": north},
+            )
+            assert rows.all() == [("published", old_end), ("draft", new_end)]
+
+    _run(_with_engine(migrated, exercise))
+
+
+@pytest.mark.integration
+def test_policy_concurrent_publications_serialize(
+    migrated: OwnedTarget, policy_locations: tuple[str, str]
+) -> None:
+    from retailagent.domain.policy_documents import PolicyVersion
+    from retailagent.infrastructure.db.policy_store import PolicyStore
+
+    async def exercise(engine: Any) -> None:
+        north, _ = policy_locations
+        store = PolicyStore(engine)
+        for version in (1, 2, 3):
+            await store.create_draft(
+                PolicyVersion(north, "en", version, "Policy", date(2026, version, 1)),
+                b"Policy",
+                [north],
+            )
+        await store.publish(north, 1)
+        publish = text("SELECT public.policy_publish_version(:doc, :version)")
+        async with engine.connect() as third:
+            async with engine.begin() as second:
+                second_pid = await second.scalar(text("SELECT pg_backend_pid()"))
+                third_pid = await third.scalar(text("SELECT pg_backend_pid()"))
+                await third.execute(text("SET LOCAL statement_timeout = '5s'"))
+                await second.execute(publish, {"doc": north, "version": 2})
+                pending = asyncio.ensure_future(
+                    third.execute(publish, {"doc": north, "version": 3})
+                )
+                try:
+                    async with asyncio.timeout(4):
+                        while not pending.done():
+                            blockers = await second.scalar(
+                                text("SELECT pg_blocking_pids(:pid)"),
+                                {"pid": third_pid},
+                            )
+                            if second_pid in blockers:
+                                break
+                            await asyncio.sleep(0.01)
+                    assert not pending.done(), "v3 published before v2 committed"
+                    await second.commit()
+                finally:
+                    await pending
+            await third.commit()
+        async with engine.connect() as conn:
+            rows = await conn.execute(
+                text(
+                    "SELECT version, effective_to FROM policy_document_version "
+                    "WHERE document_id = :doc AND status = 'published' ORDER BY version"
+                ),
+                {"doc": north},
+            )
+            assert rows.all() == [
+                (1, date(2026, 2, 1)),
+                (2, date(2026, 3, 1)),
+                (3, None),
+            ]
+
+    _run(_with_engine(migrated, exercise))
 
 
 @pytest.mark.integration
@@ -3199,6 +3320,7 @@ def test_policy_publication_freezes_version_scope_chunks_and_locale(
             await store.publish(north, 1)
             statements = (
                 "UPDATE policy_document_version SET title = 'mutated' WHERE document_id = :doc AND version = 1",
+                "UPDATE policy_document_version SET effective_to = DATE '2026-02-01' WHERE document_id = :doc AND version = 1",
                 "DELETE FROM policy_document_version WHERE document_id = :doc AND version = 1",
                 "UPDATE policy_document SET locale = 'tr' WHERE document_id = :doc",
                 "UPDATE policy_chunk SET text = 'edit' WHERE document_id = :doc AND version = 1",
