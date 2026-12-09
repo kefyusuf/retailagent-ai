@@ -28,6 +28,7 @@ class Permission(StrEnum):
     INVENTORY_READ = "inventory:read"
     SALES_READ = "sales:read"
     INVENTORY_SIMULATE = "inventory:simulate"
+    POLICY_READ = "policy:read"
 
 
 @dataclass(frozen=True, slots=True)

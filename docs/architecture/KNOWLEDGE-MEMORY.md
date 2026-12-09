@@ -17,3 +17,10 @@ Live stock uses typed operational reads, not embeddings. Treat documents and ret
 | Learned guidance | Proposed only, isolated from policy |
 
 No autonomous promotion of learned memory. Scope by actor/region, enforce retrieval ACL, provenance, TTL and deletion. Demo defaults: raw conversation 30 days, trace metadata 30 days, synthetic audit/evidence 90 days; owner must approve actual retention before external deployment. Never delete unresolved execution evidence automatically. No chain-of-thought storage.
+
+## Implemented in M4-01
+
+- Trusted ingestion in `PolicyStore` creates drafts and publishes them in a separate transaction after validating the version, location scope, contiguous offsets and SHA-256 checksums. PostgreSQL guards published versions and their chunks and scopes against changes. A document ID has one fixed locale.
+- Sources are strict UTF-8 normalized to LF and NFC with trailing spaces and tabs trimmed from each line. Chunks preserve paragraph separators and split long paragraphs at 1,024 Unicode code points. Citation offsets are zero-based, end-exclusive indices into the normalized text. Each citation includes the document ID, version, zero-based ordinal and chunk SHA-256.
+- `current_policy_chunks` requires token delegation and a trusted grant for `policy:read` at the exact requested location before opening a read-only transaction. It filters by publication, location, locale and the half-open effective window. Overlapping effective versions for one document in the requested scope raise a conflict.
+- The PostgreSQL tests ingest both synthetic transfer policy fixtures as version 1. They remain reference material for the structured ERP policy. Ranking and retrieval evaluation are deferred to M4-02.

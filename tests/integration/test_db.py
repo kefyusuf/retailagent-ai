@@ -79,7 +79,7 @@ PROJECT_PREFIX = "retailagent-it-"
 DB_USER = "retailagent_owner"
 DB_NAME = "retailagent"
 LOOPBACK = "127.0.0.1"
-HEAD_REVISION = "0002_erp_simulator"
+HEAD_REVISION = "0003_policy_documents"
 
 Runner = Callable[[list[str], Mapping[str, str] | None], str]
 
@@ -775,6 +775,8 @@ ERP_TABLES = (
     "erp_policy_region_pair, erp_transfer_policy, erp_daily_sales, erp_inventory, "
     "erp_location"
 )
+# The owned test database also has a policy scope FK to erp_location.
+RESET_TABLES = f"policy_version_scope, {ERP_TABLES}"
 ERP_AS_OF = date(2026, 3, 15)
 ERP_T0 = datetime(2026, 3, 15, 6, 0, tzinfo=UTC)
 ERP_T1 = ERP_T0 + timedelta(hours=1)
@@ -818,7 +820,7 @@ def _seed(target: OwnedTarget, **overrides: Any) -> None:
     engine = _sync_engine(target)
     try:
         with engine.begin() as conn:
-            conn.execute(text(f"TRUNCATE {ERP_TABLES} RESTART IDENTITY"))
+            conn.execute(text(f"TRUNCATE {RESET_TABLES} RESTART IDENTITY"))
             conn.execute(
                 text("INSERT INTO erp_location VALUES (:l, :r)"),
                 [
@@ -2129,7 +2131,7 @@ def _load_synthetic(
 def _reset_owned_erp(target: OwnedTarget) -> None:
     """Existing test-only reset, limited to the verified owned fixture."""
     verify_running(_docker, target)
-    _sql(target, f"TRUNCATE {ERP_TABLES} RESTART IDENTITY")
+    _sql(target, f"TRUNCATE {RESET_TABLES} RESTART IDENTITY")
 
 
 def _table_counts(target: OwnedTarget) -> dict[str, int]:
@@ -2754,3 +2756,286 @@ def test_sales_tool_distinguishes_unknown_sku_from_missing_history(
     )
     assert len(out.missing_dates) == 14
     assert _full_dump(migrated) == before
+
+
+# --- M4-01 versioned policy ingestion and reads -------------------------------
+
+
+@pytest.fixture
+def policy_locations(migrated: OwnedTarget) -> tuple[str, str]:
+    prefix = secrets.token_hex(8)
+    locations = (f"policy-north-{prefix}", f"policy-south-{prefix}")
+    engine = _sync_engine(migrated)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO erp_location (location_id, region) VALUES (:id, :region)"
+                ),
+                [
+                    {"id": locations[0], "region": "north"},
+                    {"id": locations[1], "region": "south"},
+                ],
+            )
+    finally:
+        engine.dispose()
+    return locations
+
+
+def _policy_reader(location: str) -> tuple[Identity, Grant]:
+    return (
+        Identity(
+            "https://issuer.test.invalid/",
+            "policy-reader",
+            "test",
+            frozenset({"policy:read"}),
+        ),
+        Grant(frozenset({Permission("policy:read")}), frozenset({location})),
+    )
+
+
+@pytest.mark.integration
+def test_policy_dates_draft_and_conflict(
+    migrated: OwnedTarget, policy_locations: tuple[str, str]
+) -> None:
+    from retailagent.domain.policy_documents import PolicyVersion
+    from retailagent.infrastructure.db.policy_store import (
+        PolicyStore,
+        PolicyVersionConflict,
+    )
+
+    async def exercise() -> None:
+        engine = _engine(migrated)
+        store = PolicyStore(engine)
+        north, south = policy_locations
+        identity, grant = _policy_reader(north)
+        document = north
+        start, boundary = date(2026, 1, 1), date(2026, 2, 1)
+        try:
+            await store.create_draft(
+                PolicyVersion(document, "en", 1, "Original", start, boundary),
+                b"Original",
+                [north],
+            )
+            assert (
+                await store.current_policy_chunks(identity, grant, north, start, "en")
+                == ()
+            )
+            await store.publish(document, 1)
+            await store.create_draft(
+                PolicyVersion(document, "en", 2, "Revision", boundary),
+                b"Revision",
+                [north],
+            )
+            assert (
+                await store.current_policy_chunks(
+                    identity, grant, north, boundary, "en"
+                )
+                == ()
+            )
+            await store.publish(document, 2)
+            assert [
+                chunk.version
+                for chunk in await store.current_policy_chunks(
+                    identity, grant, north, start, "en"
+                )
+            ] == [1]
+            assert [
+                chunk.version
+                for chunk in await store.current_policy_chunks(
+                    identity, grant, north, boundary, "en"
+                )
+            ] == [2]
+            await store.create_draft(
+                PolicyVersion(document, "en", 3, "South only", boundary),
+                b"South only",
+                [south],
+            )
+            await store.publish(document, 3)
+            assert [
+                chunk.version
+                for chunk in await store.current_policy_chunks(
+                    identity, grant, north, boundary, "en"
+                )
+            ] == [2]
+            await store.create_draft(
+                PolicyVersion(document, "en", 4, "Conflicting", boundary),
+                b"Overlap",
+                [north],
+            )
+            await store.publish(document, 4)
+            with pytest.raises(PolicyVersionConflict):
+                await store.current_policy_chunks(
+                    identity, grant, north, boundary, "en"
+                )
+        finally:
+            await engine.dispose()
+
+    _run(exercise())
+
+
+@pytest.mark.integration
+def test_policy_publication_freezes_version_scope_chunks_and_locale(
+    migrated: OwnedTarget, policy_locations: tuple[str, str]
+) -> None:
+    from retailagent.domain.policy_documents import PolicyVersion
+    from retailagent.infrastructure.db.policy_store import PolicyStore
+
+    async def exercise() -> None:
+        engine = _engine(migrated)
+        store = PolicyStore(engine)
+        north, south = policy_locations
+        try:
+            await store.create_draft(
+                PolicyVersion(north, "en", 1, "Policy", date(2026, 1, 1)),
+                b"Text",
+                [north],
+            )
+            await store.create_draft(
+                PolicyVersion(north, "en", 2, "Draft", date(2026, 2, 1)),
+                b"Draft",
+                [south],
+            )
+            await store.publish(north, 1)
+            statements = (
+                "UPDATE policy_document_version SET title = 'mutated' WHERE document_id = :doc AND version = 1",
+                "DELETE FROM policy_document_version WHERE document_id = :doc AND version = 1",
+                "UPDATE policy_document SET locale = 'tr' WHERE document_id = :doc",
+                "UPDATE policy_chunk SET text = 'edit' WHERE document_id = :doc AND version = 1",
+                "DELETE FROM policy_chunk WHERE document_id = :doc AND version = 1",
+                "UPDATE policy_chunk SET version = 1, ordinal = 5 WHERE document_id = :doc AND version = 2",
+                "INSERT INTO policy_chunk (document_id, version, ordinal, start_offset, end_offset, text, text_sha256) "
+                "SELECT document_id, version, 5, start_offset, end_offset, text, text_sha256 "
+                "FROM policy_chunk WHERE document_id = :doc AND version = 1",
+                "UPDATE policy_version_scope SET location_id = :south WHERE document_id = :doc AND version = 1",
+                "DELETE FROM policy_version_scope WHERE document_id = :doc AND version = 1",
+                "UPDATE policy_version_scope SET version = 1 WHERE document_id = :doc AND version = 2",
+                "INSERT INTO policy_version_scope (document_id, version, location_id) VALUES (:doc, 1, :south)",
+            )
+            for statement in statements:
+                with pytest.raises(DBAPIError) as caught:
+                    async with engine.begin() as conn:
+                        await conn.execute(
+                            text(statement), {"doc": north, "south": south}
+                        )
+                assert caught.value.orig.sqlstate == "55000", statement
+        finally:
+            await engine.dispose()
+
+    _run(exercise())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "invalid", ["empty", "chunk-hash", "source-hash", "no-scope", "unknown", "locale"]
+)
+def test_policy_invalid_drafts_cannot_publish(
+    migrated: OwnedTarget, policy_locations: tuple[str, str], invalid: str
+) -> None:
+    from retailagent.domain.policy_documents import PolicyValidationError, PolicyVersion
+    from retailagent.infrastructure.db.policy_store import PolicyStore
+
+    async def exercise() -> None:
+        engine = _engine(migrated)
+        store = PolicyStore(engine)
+        north, _ = policy_locations
+        start = date(2026, 1, 1)
+        identity, grant = _policy_reader(north)
+        try:
+            with pytest.raises(PolicyValidationError):
+                await store.create_draft(
+                    PolicyVersion(
+                        north, "de" if invalid == "locale" else "en", 1, "Policy", start
+                    ),
+                    b" \n" if invalid == "empty" else b"Valid text",
+                    []
+                    if invalid == "no-scope"
+                    else ["unknown-location"]
+                    if invalid == "unknown"
+                    else [north],
+                )
+                if invalid in {"chunk-hash", "source-hash"}:
+                    table, column = (
+                        ("policy_chunk", "text_sha256")
+                        if invalid == "chunk-hash"
+                        else ("policy_document_version", "source_sha256")
+                    )
+                    async with engine.begin() as conn:
+                        await conn.execute(
+                            text(
+                                f"UPDATE {table} SET {column} = :hash WHERE document_id = :doc"
+                            ),
+                            {"doc": north, "hash": "0" * 64},
+                        )
+                await store.publish(north, 1)
+            assert (
+                await store.current_policy_chunks(identity, grant, north, start, "en")
+                == ()
+            )
+            async with engine.connect() as conn:
+                statuses = await conn.scalars(
+                    text(
+                        "SELECT status FROM policy_document_version WHERE document_id = :doc"
+                    ),
+                    {"doc": north},
+                )
+                assert statuses.all() == (
+                    [] if invalid in {"unknown", "locale"} else ["draft"]
+                )
+        finally:
+            await engine.dispose()
+
+    _run(exercise())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("locale", ["en", "tr"])
+def test_fixture_ingestion_returns_scoped_citations(
+    migrated: OwnedTarget, policy_locations: tuple[str, str], locale: str
+) -> None:
+    from hashlib import sha256
+
+    from retailagent.domain.policy_documents import PolicyVersion
+    from retailagent.infrastructure.db.policy_store import PolicyStore
+
+    async def exercise() -> None:
+        engine = _engine(migrated)
+        store = PolicyStore(engine)
+        north, south = policy_locations
+        identity, grant = _policy_reader(north)
+        day = date(2026, 1, 1)
+        fixture = (
+            REPO_ROOT / "docs" / "fixtures" / f"synthetic-transfer-policy.{locale}.md"
+        )
+        normalized = fixture.read_text(encoding="utf-8")
+        other_locale = "en" if locale == "tr" else "tr"
+        try:
+            for document, language, location, source in (
+                (north, locale, north, fixture.read_bytes()),
+                (south, locale, south, b"Other region"),
+                (f"{north}-other", other_locale, north, b"Other language"),
+            ):
+                await store.create_draft(
+                    PolicyVersion(
+                        document, language, 1, "Synthetic transfer policy", day
+                    ),
+                    source,
+                    [location],
+                )
+                await store.publish(document, 1)
+            chunks = await store.current_policy_chunks(
+                identity, grant, north, day, locale
+            )
+            assert "".join(chunk.text for chunk in chunks) == normalized
+            for ordinal, chunk in enumerate(chunks):
+                assert (chunk.document_id, chunk.version, chunk.ordinal) == (
+                    north,
+                    1,
+                    ordinal,
+                )
+                assert normalized[chunk.start_offset : chunk.end_offset] == chunk.text
+                assert chunk.sha256 == sha256(chunk.text.encode()).hexdigest()
+        finally:
+            await engine.dispose()
+
+    _run(exercise())
