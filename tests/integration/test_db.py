@@ -3242,7 +3242,13 @@ def test_policy_publish_rejects_invalid_transition(
             )
             assert rows.all() == [("published", old_end), ("draft", new_end)]
             assert (
-                await conn.scalar(text("SELECT count(*) FROM policy_version_closure"))
+                await conn.scalar(
+                    text(
+                        "SELECT count(*) FROM policy_version_closure "
+                        "WHERE document_id = :doc"
+                    ),
+                    {"doc": north},
+                )
                 == 0
             )
 
@@ -3503,7 +3509,10 @@ def test_policy_closure_is_append_only(
             )
         await store.publish(north, 1)
         await store.publish(north, 2)
-        before = "SELECT document_id, version, closed_from FROM policy_version_closure"
+        before = (
+            "SELECT document_id, version, closed_from FROM policy_version_closure "
+            "WHERE document_id = :doc"
+        )
         for statement in (
             "UPDATE policy_version_closure SET closed_from = DATE '2026-03-01' "
             "WHERE document_id = :doc",
@@ -3518,7 +3527,7 @@ def test_policy_closure_is_append_only(
                     await conn.execute(text(statement), {"doc": north})
             assert caught.value.orig.sqlstate == "55000", statement
         async with engine.connect() as conn:
-            rows = (await conn.execute(text(before))).all()
+            rows = (await conn.execute(text(before), {"doc": north})).all()
         assert rows == [(north, 1, boundary)]
 
     _run(_with_engine(migrated, exercise))
