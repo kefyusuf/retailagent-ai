@@ -62,13 +62,15 @@ class PolicyStore:
             async with _write_transaction(self._engine) as conn:
                 await conn.execute(
                     text(
-                        "INSERT INTO policy_document (document_id, locale) VALUES (:doc, :locale)"
+                        "INSERT INTO public.policy_document (document_id, locale) VALUES (:doc, :locale)"
                         " ON CONFLICT (document_id) DO NOTHING"
                     ),
                     {"doc": metadata.document_id, "locale": metadata.locale},
                 )
                 locale = await conn.scalar(
-                    text("SELECT locale FROM policy_document WHERE document_id = :doc"),
+                    text(
+                        "SELECT locale FROM public.policy_document WHERE document_id = :doc"
+                    ),
                     {"doc": metadata.document_id},
                 )
                 if locale != metadata.locale:
@@ -76,7 +78,7 @@ class PolicyStore:
 
                 await conn.execute(
                     text(
-                        "INSERT INTO policy_document_version"
+                        "INSERT INTO public.policy_document_version"
                         " (document_id, version, title, effective_from, effective_to, source_sha256)"
                         " VALUES (:doc, :version, :title, :valid_from, :valid_to, :checksum)"
                     ),
@@ -91,7 +93,7 @@ class PolicyStore:
                 if scope:
                     await conn.execute(
                         text(
-                            "INSERT INTO policy_version_scope (document_id, version, location_id)"
+                            "INSERT INTO public.policy_version_scope (document_id, version, location_id)"
                             " VALUES (:doc, :version, :location)"
                         ),
                         [{**key, "location": location} for location in scope],
@@ -99,7 +101,7 @@ class PolicyStore:
                 if prepared.chunks:
                     await conn.execute(
                         text(
-                            "INSERT INTO policy_chunk"
+                            "INSERT INTO public.policy_chunk"
                             " (document_id, version, ordinal, start_offset, end_offset,"
                             " text, text_sha256)"
                             " VALUES (:doc, :version, :ordinal, :start, :end, :body, :checksum)"
@@ -159,10 +161,10 @@ class PolicyStore:
                     WITH effective AS (
                         SELECT v.document_id, v.version,
                                count(*) OVER (PARTITION BY v.document_id) AS version_count
-                        FROM policy_version_scope AS s
-                        JOIN policy_document_version AS v USING (document_id, version)
-                        JOIN policy_document AS d USING (document_id)
-                        LEFT JOIN policy_version_closure AS c USING (document_id, version)
+                        FROM public.policy_version_scope AS s
+                        JOIN public.policy_document_version AS v USING (document_id, version)
+                        JOIN public.policy_document AS d USING (document_id)
+                        LEFT JOIN public.policy_version_closure AS c USING (document_id, version)
                         WHERE s.location_id = :location AND d.locale = :locale
                           AND v.status = 'published' AND v.effective_from <= :as_of
                           AND (COALESCE(v.effective_to, c.closed_from) IS NULL
@@ -171,7 +173,7 @@ class PolicyStore:
                     SELECT e.document_id, e.version, e.version_count,
                            c.ordinal, c.start_offset, c.end_offset, c.text, c.text_sha256
                     FROM effective AS e
-                    LEFT JOIN policy_chunk AS c
+                    LEFT JOIN public.policy_chunk AS c
                         ON (c.document_id, c.version) = (e.document_id, e.version)
                        AND e.version_count = 1
                     ORDER BY e.document_id, c.ordinal

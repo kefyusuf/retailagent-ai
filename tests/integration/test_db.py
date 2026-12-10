@@ -3531,3 +3531,109 @@ def test_policy_closure_is_append_only(
         assert rows == [(north, 1, boundary)]
 
     _run(_with_engine(migrated, exercise))
+
+
+@pytest.mark.integration
+def test_policy_publish_rejects_reversed_start_order(
+    migrated: OwnedTarget, policy_locations: tuple[str, str]
+) -> None:
+    from retailagent.domain.policy_documents import PolicyValidationError, PolicyVersion
+    from retailagent.infrastructure.db.policy_store import PolicyStore
+
+    async def exercise(engine: Any) -> None:
+        north, _ = policy_locations
+        store = PolicyStore(engine)
+        for version, start, end in (
+            (1, date(2026, 1, 1), None),
+            (3, date(2026, 3, 1), date(2026, 4, 1)),
+            (2, date(2026, 5, 1), None),
+        ):
+            await store.create_draft(
+                PolicyVersion(north, "en", version, "Policy", start, end),
+                b"Policy",
+                [north],
+            )
+        await store.publish(north, 1)
+        await store.publish(north, 3)
+        with pytest.raises(PolicyValidationError, match="effective"):
+            await store.publish(north, 2)
+        async with engine.connect() as conn:
+            statuses = await conn.execute(
+                text(
+                    "SELECT version, status FROM policy_document_version "
+                    "WHERE document_id = :doc ORDER BY version"
+                ),
+                {"doc": north},
+            )
+            assert statuses.all() == [
+                (1, "published"),
+                (2, "draft"),
+                (3, "published"),
+            ]
+
+    _run(_with_engine(migrated, exercise))
+
+
+@pytest.mark.integration
+def test_policy_store_ignores_search_path_shadow_schema(
+    migrated: OwnedTarget, policy_locations: tuple[str, str]
+) -> None:
+    from sqlalchemy import event
+
+    from retailagent.domain.policy_documents import PolicyVersion
+    from retailagent.infrastructure.db.policy_store import PolicyStore
+
+    shadow = f"shadow_{secrets.token_hex(4)}"
+    names = (
+        "policy_document",
+        "policy_document_version",
+        "policy_version_scope",
+        "policy_chunk",
+        "policy_version_closure",
+    )
+    sync = _sync_engine(migrated)
+    with sync.begin() as conn:
+        conn.execute(text(f"CREATE SCHEMA {shadow}"))
+        for name in names:
+            conn.execute(text(f"CREATE TABLE {shadow}.{name} (LIKE public.{name})"))
+
+    async def exercise() -> None:
+        engine = _engine(migrated)
+
+        @event.listens_for(engine.sync_engine, "connect")
+        def _shadow(dbapi_connection: Any, _record: Any) -> None:
+            cursor = dbapi_connection.cursor()
+            cursor.execute(f"SET search_path = {shadow}, public")
+            cursor.close()
+
+        north, _ = policy_locations
+        store = PolicyStore(engine)
+        identity, grant = _policy_reader(north)
+        boundary = date(2026, 2, 1)
+        try:
+            for version, start in ((1, date(2026, 1, 1)), (2, boundary)):
+                await store.create_draft(
+                    PolicyVersion(north, "en", version, f"v{version}", start),
+                    f"Text {version}".encode(),
+                    [north],
+                )
+                await store.publish(north, version)
+            chunks = await store.current_policy_chunks(
+                identity, grant, north, boundary, "en"
+            )
+            assert [(c.version, c.text) for c in chunks] == [(2, "Text 2")]
+            before = await store.current_policy_chunks(
+                identity, grant, north, boundary - timedelta(days=1), "en"
+            )
+            assert [(c.version, c.text) for c in before] == [(1, "Text 1")]
+        finally:
+            await engine.dispose()
+
+    try:
+        _run(exercise())
+        with sync.connect() as conn:
+            for name in names:
+                assert conn.scalar(text(f"SELECT count(*) FROM {shadow}.{name}")) == 0
+    finally:
+        with sync.begin() as conn:
+            conn.execute(text(f"DROP SCHEMA {shadow} CASCADE"))

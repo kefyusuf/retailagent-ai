@@ -176,6 +176,12 @@ PUBLICATION = [
                 RAISE EXCEPTION 'policy effective start must follow earlier versions'
                     USING ERRCODE = '22023';
             END IF;
+            IF published.version > target_version
+                AND draft.effective_from >= published.effective_from
+            THEN
+                RAISE EXCEPTION 'policy effective start must precede later versions'
+                    USING ERRCODE = '22023';
+            END IF;
             IF daterange(published.effective_from, published.effective_end)
                 && daterange(draft.effective_from, draft.effective_to)
             THEN
