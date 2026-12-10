@@ -91,4 +91,5 @@ def test_permissions_are_read_only() -> None:
         "inventory:read",
         "sales:read",
         "inventory:simulate",
+        "policy:read",
     }
