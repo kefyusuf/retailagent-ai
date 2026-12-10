@@ -3638,3 +3638,41 @@ def test_policy_store_ignores_search_path_shadow_schema(
     finally:
         with sync.begin() as conn:
             conn.execute(text(f"DROP SCHEMA {shadow} CASCADE"))
+
+
+@pytest.mark.integration
+def test_policy_publish_retry_is_idempotent(
+    migrated: OwnedTarget, policy_locations: tuple[str, str]
+) -> None:
+    from retailagent.domain.policy_documents import PolicyValidationError, PolicyVersion
+    from retailagent.infrastructure.db.policy_store import PolicyStore
+
+    async def exercise(engine: Any) -> None:
+        north, _ = policy_locations
+        store = PolicyStore(engine)
+        boundary = date(2026, 2, 1)
+        for version, start in ((1, date(2026, 1, 1)), (2, boundary)):
+            await store.create_draft(
+                PolicyVersion(north, "en", version, "Policy", start),
+                b"Policy",
+                [north],
+            )
+        await store.publish(north, 1)
+        await store.publish(north, 2)
+        snapshot = (
+            "SELECT v.version, v.status, v.published_at, c.closed_from "
+            "FROM policy_document_version AS v "
+            "LEFT JOIN policy_version_closure AS c USING (document_id, version) "
+            "WHERE v.document_id = :doc ORDER BY v.version"
+        )
+        async with engine.connect() as conn:
+            before = (await conn.execute(text(snapshot), {"doc": north})).all()
+        await store.publish(north, 2)
+        await store.publish(north, 1)
+        async with engine.connect() as conn:
+            after = (await conn.execute(text(snapshot), {"doc": north})).all()
+        assert after == before
+        with pytest.raises(PolicyValidationError):
+            await store.publish(north, 9)
+
+    _run(_with_engine(migrated, exercise))

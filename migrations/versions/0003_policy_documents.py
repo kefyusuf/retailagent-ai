@@ -112,6 +112,10 @@ PUBLICATION = [
         SELECT * INTO draft FROM public.policy_document_version
         WHERE (document_id, version) = (target_document, target_version)
         FOR UPDATE;
+        -- A retry after a lost commit response must not fail or touch closure records.
+        IF FOUND AND draft.status = 'published' THEN
+            RETURN;
+        END IF;
         IF NOT FOUND OR draft.status <> 'draft' THEN
             RAISE EXCEPTION 'policy version is not a draft' USING ERRCODE = '22023';
         END IF;
