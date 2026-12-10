@@ -3605,6 +3605,7 @@ def test_policy_store_ignores_search_path_shadow_schema(
             cursor = dbapi_connection.cursor()
             cursor.execute(f"SET search_path = {shadow}, public")
             cursor.close()
+            dbapi_connection.commit()
 
         north, _ = policy_locations
         store = PolicyStore(engine)
