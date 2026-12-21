@@ -1,5 +1,5 @@
 # Work item backlog
-Status: Proposed. M1-01..M1-05 merged and M1 closed (main CI run 47326386021); M2-01 and M2-02 merged; M2-03 merged and its remediation #22 accepted and merged (PR #23, main CI run 47355710141); M2-04 merged and M2 closed (main CI run 47360071289); M3-01 merged and accepted (PR #27, main CI run 47419981389 at 180fdaa: 919 unit, 76 PostgreSQL integration); M3-02 merged (PR #29); M4-01 in review; M3-03, M4-02 and later items not started.
+Status: Closed at M4-01 by owner decision O-06 (see [decision log](DECISION-LOG.md)). M1-01..M1-05 merged and M1 closed (main CI run 47326386021); M2-01 and M2-02 merged; M2-03 merged and its remediation #22 accepted and merged (PR #23, main CI run 47355710141); M2-04 merged and M2 closed (main CI run 47360071289); M3-01 merged and accepted (PR #27, main CI run 47419981389 at 180fdaa: 919 unit, 76 PostgreSQL integration); M3-02 merged (PR #29); M4-01 merged (PR #34, main CI run 48515271364 at 47b0f36: 1127 unit, 117 PostgreSQL integration). M3-03 (PR #31 closed unmerged), M4-02 and all later items are not planned. The table below is the original backlog, kept as a record.
 
 | ID | Work item | Dependency | Evidence / acceptance |
 |---|---|---|---|
