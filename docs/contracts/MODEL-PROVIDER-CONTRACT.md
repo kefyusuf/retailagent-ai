@@ -84,4 +84,4 @@ Benchmark same versioned dataset, prompts, tool schemas, seed where supported, a
 
   `provider_request_id` and `returned_model` are untrusted provider values. They appear only on successful results, are hidden from `repr` and are excluded from `log_fields()`.
   - Cost is `zero_offline` for offline adapters and `unknown` otherwise. There is no price catalogue and no shared ledger.
-- Deferred to M3-03 (owner gate): a live provider adapter, a real tokenizer, provider limits and the cost policy.
+- Not planned (M3-03, owner decision O-06): a live provider adapter, a real tokenizer, provider limits and the cost policy.

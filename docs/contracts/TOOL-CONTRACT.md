@@ -37,7 +37,7 @@ Return typed result with status, result reference, error code, retryability, obs
 
   - `inventory.get_positions` keeps its plural name but reads one exact location and SKU in v1.
   - `inventory.simulate_transfer` recomputes the M2 plan in a READ ONLY transaction. It persists no proposal, receipt or reservation.
-  - Deferred: `knowledge.search_policy` to M4; `inventory.create_proposal` and `inventory.execute_transfer` to M7.
+  - Not planned (owner decision O-06): `knowledge.search_policy` (M4), `inventory.create_proposal` and `inventory.execute_transfer` (M7).
 - Offering a tool is not authorization. Tools are offered only when all their permissions are effective, and every dispatch authorizes again.
 - Dispatch of one model `ToolCall`:
   1. Check the trusted context.

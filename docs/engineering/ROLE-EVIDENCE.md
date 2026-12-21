@@ -1,5 +1,5 @@
 # Tech Lead role evidence map
-Status: Planned, not demonstrated
+Status: Original plan, not demonstrated as a whole. Feature development closed at M4-01; see [owner decision O-06](../roadmap/DECISION-LOG.md).
 
 | Role requirement | Deliverable / proof |
 |---|---|
